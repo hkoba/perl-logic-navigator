@@ -20,6 +20,11 @@ pub struct Theme {
     pub selection_bg: Hsla,
     pub current_op_bg: Hsla,
     pub accent: Hsla,
+    /// The line the debugger stopped at.
+    pub stop_line_bg: Hsla,
+    pub breakpoint_fg: Hsla,
+    pub button_bg: Hsla,
+    pub button_disabled_fg: Hsla,
 }
 
 impl Global for Theme {}
@@ -68,6 +73,10 @@ impl Theme {
             selection_bg: hsla(0.12, 0.6, 0.45, 0.45),
             current_op_bg: hsla(0.33, 0.5, 0.35, 0.5),
             accent: rgb(0x7aa2f7).into(),
+            stop_line_bg: hsla(0.14, 0.75, 0.42, 0.6),
+            breakpoint_fg: hsla(0.0, 0.8, 0.62, 1.),
+            button_bg: rgb(0x3a3a50).into(),
+            button_disabled_fg: rgb(0x5e5e6a).into(),
         });
     }
 

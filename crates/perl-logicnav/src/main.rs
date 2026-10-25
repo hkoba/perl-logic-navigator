@@ -19,7 +19,10 @@ use gpui::{
     prelude::*, px, size,
 };
 use theme::Theme;
-use workspace::{ClearSelection, Quit, ToggleOpTreeMode, Workspace};
+use workspace::{
+    ClearSelection, FocusEval, Quit, RunOrContinue, StepLine, StepOver, ToggleBreakpoint,
+    ToggleOpTreeMode, Workspace,
+};
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("perl_logicnav=info,warn"))
@@ -39,6 +42,11 @@ fn main() {
         cx.bind_keys([
             KeyBinding::new("ctrl-t", ToggleOpTreeMode, Some("Workspace")),
             KeyBinding::new("escape", ClearSelection, Some("Workspace")),
+            KeyBinding::new("f5", RunOrContinue, Some("Workspace")),
+            KeyBinding::new("f10", StepOver, Some("Workspace")),
+            KeyBinding::new("f11", StepLine, Some("Workspace")),
+            KeyBinding::new("f9", ToggleBreakpoint, Some("Workspace")),
+            KeyBinding::new("ctrl-e", FocusEval, Some("Workspace")),
             KeyBinding::new("ctrl-q", Quit, None),
         ]);
         cx.on_action(|_: &Quit, cx: &mut App| cx.quit());

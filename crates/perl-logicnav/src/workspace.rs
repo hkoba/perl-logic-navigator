@@ -8,22 +8,38 @@ use std::time::Duration;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    App, Context, FocusHandle, Focusable, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ScrollHandle, ScrollStrategy, SharedString, Task, UniformListScrollHandle, Window, actions,
-    div, prelude::*, px, uniform_list,
+    App, Context, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ScrollHandle, ScrollStrategy, SharedString, Task, UniformListScrollHandle,
+    Window, actions, div, prelude::*, px, uniform_list,
 };
 use logicnav_protocol::{
-    Call, EventKind, FileInfo, HelloParams, IrResult, LoadParams, LoadResult, LogicRangeParams,
-    LogicRangeResult, PROTOCOL_VERSION, SourceParams, SourceResult, SubInfo, SubIrParams,
-    SubRef, SubsParams,
+    BreakpointParams, BreakpointResult, Call, CallSubResult, ClearBreakpointParams,
+    EvalStringParams, EventKind, FileInfo, HelloParams, IrResult, LoadParams, LoadResult,
+    LogicRangeParams, LogicRangeResult, PROTOCOL_VERSION, SourceParams, SourceResult,
+    StackFrame, StoppedParams, SubInfo, SubIrParams, SubRef, SubsParams,
 };
 
-use crate::session::{RunState, Session, SourceText};
+use crate::session::{Breakpoint, RunState, Session, SourceText};
 use crate::theme::Theme;
 use crate::util::{self, OpRow};
 use crate::worker_client::{self, Stream, WorkerClient, WorkerMsg};
 
-actions!(logicnav, [ToggleOpTreeMode, Quit, ClearSelection]);
+actions!(
+    logicnav,
+    [
+        ToggleOpTreeMode,
+        Quit,
+        ClearSelection,
+        /// Start the program, or continue from a stop.
+        RunOrContinue,
+        StepLine,
+        StepOver,
+        /// Toggle a breakpoint on the selected (or stopped) line.
+        ToggleBreakpoint,
+        /// Put the cursor in the `perl>` line.
+        FocusEval
+    ]
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpTreeMode {
@@ -34,6 +50,8 @@ pub enum OpTreeMode {
 pub struct Workspace {
     pub session: Session,
     focus: FocusHandle,
+    /// The `perl>` input line.
+    eval_focus: FocusHandle,
     source_scroll: UniformListScrollHandle,
     nav_scroll: UniformListScrollHandle,
     optree_scroll: UniformListScrollHandle,
@@ -62,6 +80,7 @@ impl Workspace {
         let mut ws = Workspace {
             session,
             focus: cx.focus_handle(),
+            eval_focus: cx.focus_handle(),
             source_scroll: UniformListScrollHandle::new(),
             nav_scroll: UniformListScrollHandle::new(),
             optree_scroll: UniformListScrollHandle::new(),
@@ -104,13 +123,22 @@ impl Workspace {
             }
             WorkerMsg::Event(EventKind::Exited { code }) => {
                 self.session.run_state = RunState::Exited(code);
+                self.session.stopped = None;
+                self.session.stack.clear();
                 self.session.status = format!("program exited with {code}");
             }
-            WorkerMsg::Event(EventKind::NewSubs { .. }) => self.refresh_subs(cx),
-            WorkerMsg::Event(EventKind::Stopped(s)) => {
-                self.session.run_state = RunState::Stopped;
-                self.session.status = format!("stopped at {}:{}", s.file, s.line);
+            WorkerMsg::Event(EventKind::NewSubs { added, removed }) => {
+                let names: Vec<String> = added.iter().map(|s| format!("{}::{}", s.package, s.name)).collect();
+                if !names.is_empty() {
+                    self.session.push_console(Stream::Stderr, format!("[new subs] {}", names.join(" ")));
+                }
+                if !removed.is_empty() {
+                    self.session.push_console(Stream::Stderr, format!("[subs gone] {}", removed.len()));
+                }
+                self.refresh_subs(cx);
+                self.refresh_files(cx);
             }
+            WorkerMsg::Event(EventKind::Stopped(s)) => self.on_stopped(s, cx),
             WorkerMsg::Output(stream, text) => {
                 self.session.push_console(stream, text);
                 self.console_scroll.scroll_to_bottom();
@@ -275,6 +303,7 @@ impl Workspace {
                             ws.session.ir = Some(Arc::new(ir));
                             ws.collapsed.clear();
                             ws.rebuild_optree();
+                            ws.highlight_stop();
                         }
                     }
                     Err(e) => ws.session.status = format!("ir failed: {e}"),
@@ -400,6 +429,7 @@ impl Workspace {
                             ws.collapsed.clear();
                             ws.rebuild_optree();
                             ws.session.selection = keep_sel;
+                            ws.highlight_stop();
                         }
                     }
                     cx.notify();
@@ -446,7 +476,338 @@ impl Workspace {
         cx.notify();
     }
 
+    // ---------------------------------------------------------- debugger
+
+    fn refresh_files(&mut self, cx: &mut Context<Self>) {
+        let Some(rx) = self.call(Call::Files) else { return };
+        cx.spawn(async move |this, cx| {
+            let files: Result<Vec<FileInfo>, String> = worker_client::typed(rx).await;
+            this.update(cx, |ws, cx| {
+                if let Ok(f) = files {
+                    ws.session.files = f;
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Send a resume-type request (`run`, `continue`, `step_*`).
+    fn resume_with(&mut self, call: Call, what: &str, cx: &mut Context<Self>) {
+        let Some(rx) = self.call(call) else { return };
+        self.session.run_state = RunState::Running;
+        self.session.stopped = None;
+        self.session.status = format!("{what}: running…");
+        let what = what.to_string();
+        cx.spawn(async move |this, cx| {
+            let r: Result<serde_json::Value, String> = worker_client::typed(rx).await;
+            this.update(cx, |ws, cx| {
+                if let Err(e) = r {
+                    ws.session.status = format!("{what} failed: {e}");
+                    // the worker refused, so the state did not change
+                    ws.session.run_state = if ws.session.stopped.is_some() {
+                        RunState::Stopped
+                    } else if matches!(ws.session.run_state, RunState::Running) {
+                        RunState::Loaded
+                    } else {
+                        ws.session.run_state
+                    };
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn run_or_continue(&mut self, _: &RunOrContinue, _: &mut Window, cx: &mut Context<Self>) {
+        match self.session.run_state {
+            RunState::Loaded => self.resume_with(Call::Run, "run", cx),
+            RunState::Stopped => self.resume_with(Call::Continue, "continue", cx),
+            RunState::Running => self.session.status = "the program is running".into(),
+            RunState::Exited(c) => {
+                self.session.status = format!("the program exited with {c}; restart perl-logicnav to run it again")
+            }
+            RunState::Idle | RunState::Gone => {}
+        }
+        cx.notify();
+    }
+
+    fn step_line(&mut self, _: &StepLine, _: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.session.run_state, RunState::Loaded | RunState::Stopped) {
+            self.resume_with(Call::StepLine, "step", cx);
+        }
+    }
+
+    fn step_over(&mut self, _: &StepOver, _: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.session.run_state, RunState::Loaded | RunState::Stopped) {
+            self.resume_with(Call::StepOver, "next", cx);
+        }
+    }
+
+    fn toggle_breakpoint_action(&mut self, _: &ToggleBreakpoint, _: &mut Window, cx: &mut Context<Self>) {
+        let line = self
+            .session
+            .selection
+            .map(|(_, head)| head)
+            .or_else(|| self.session.stop_line_here());
+        if let Some(line) = line {
+            self.toggle_breakpoint(line, cx);
+        }
+    }
+
+    /// Set or clear a breakpoint on `line` of the current file.
+    pub fn toggle_breakpoint(&mut self, line: u32, cx: &mut Context<Self>) {
+        let Some(file) = self.session.current_file.clone() else { return };
+        if matches!(self.session.run_state, RunState::Running | RunState::Idle | RunState::Gone) {
+            self.session.status = "breakpoints can be changed while the program is loaded or stopped".into();
+            cx.notify();
+            return;
+        }
+        if let Some(bp) = self.session.breakpoint_at(&file, line).cloned() {
+            let Some(rx) = self.call(Call::ClearBreakpoint(ClearBreakpointParams { id: bp.id })) else { return };
+            cx.spawn(async move |this, cx| {
+                let r: Result<serde_json::Value, String> = worker_client::typed(rx).await;
+                this.update(cx, |ws, cx| {
+                    match r {
+                        Ok(_) => ws.session.breakpoints.retain(|b| b.id != bp.id),
+                        Err(e) => ws.session.status = format!("clear breakpoint failed: {e}"),
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        } else {
+            let Some(rx) = self.call(Call::SetBreakpoint(BreakpointParams {
+                file: file.clone(),
+                line,
+            })) else {
+                return;
+            };
+            cx.spawn(async move |this, cx| {
+                let r: Result<BreakpointResult, String> = worker_client::typed(rx).await;
+                this.update(cx, |ws, cx| {
+                    match r {
+                        Ok(b) => {
+                            if !ws.session.breakpoints.iter().any(|x| x.id == b.id) {
+                                ws.session.breakpoints.push(Breakpoint {
+                                    id: b.id,
+                                    file,
+                                    line: b.line,
+                                });
+                            }
+                            ws.session.status = format!("breakpoint at line {}", b.line);
+                        }
+                        Err(e) => ws.session.status = format!("set breakpoint failed: {e}"),
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    fn on_stopped(&mut self, s: StoppedParams, cx: &mut Context<Self>) {
+        self.session.run_state = RunState::Stopped;
+        self.session.status = format!("stopped at {}:{} ({:?})", short_path(&s.file), s.line, s.reason);
+        self.session.stopped = Some(s.clone());
+        let target = s.sub_ref.clone().unwrap_or(SubRef::Main);
+        if self.session.current_sub.as_ref() != Some(&target) || self.session.ir.is_none() {
+            self.select_sub(target, cx);
+        }
+        self.open_file(s.file.clone(), Some(s.line), cx);
+        self.highlight_stop();
+        if let Some(rx) = self.call(Call::Stack) {
+            cx.spawn(async move |this, cx| {
+                let r: Result<Vec<StackFrame>, String> = worker_client::typed(rx).await;
+                this.update(cx, |ws, cx| {
+                    if let Ok(frames) = r {
+                        ws.session.stack = frames;
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    /// Select the stopped statement's op when its IR and file are shown.
+    fn highlight_stop(&mut self) {
+        let Some(line) = self.session.stop_line_here() else { return };
+        let Some(ir) = &self.session.ir else { return };
+        if let Some(id) = util::first_op_on_line(&ir.node_lines, line) {
+            self.session.selected_op = Some(id);
+            self.reveal_selected_op();
+        }
+    }
+
+    fn focus_eval(&mut self, _: &FocusEval, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.eval_focus);
+        cx.notify();
+    }
+
+    fn on_eval_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &e.keystroke;
+        match ks.key.as_str() {
+            "enter" => self.submit_eval(cx),
+            "backspace" => {
+                self.session.eval_input.pop();
+            }
+            "escape" => {
+                window.focus(&self.focus);
+            }
+            _ => {
+                let plain = !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform;
+                let typed = ks.key_char.clone().or_else(|| match ks.key.as_str() {
+                    "space" if plain => Some(" ".into()),
+                    k if plain && k.chars().count() == 1 => Some(k.to_string()),
+                    _ => None,
+                });
+                match typed {
+                    Some(t) => self.session.eval_input.push_str(&t),
+                    None => return, // not ours: let key bindings see it
+                }
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// `eval` the input line in the worker; the result goes to the console.
+    fn submit_eval(&mut self, cx: &mut Context<Self>) {
+        let code = std::mem::take(&mut self.session.eval_input);
+        let code = code.trim().to_string();
+        if code.is_empty() {
+            return;
+        }
+        if matches!(self.session.run_state, RunState::Running) {
+            self.session.status = "the program is running; eval waits for the next stop".into();
+        }
+        self.session.push_console(Stream::Stdout, format!("perl> {code}"));
+        self.console_scroll.scroll_to_bottom();
+        let Some(rx) = self.call(Call::EvalString(EvalStringParams { code })) else { return };
+        cx.spawn(async move |this, cx| {
+            let r: Result<CallSubResult, String> = worker_client::typed(rx).await;
+            this.update(cx, |ws, cx| {
+                match r {
+                    Ok(CallSubResult { error: Some(e), .. }) => {
+                        ws.session.push_console(Stream::Stderr, format!("!! {}", e.trim_end()))
+                    }
+                    Ok(CallSubResult { values, .. }) => {
+                        ws.session.push_console(Stream::Stdout, format!("=> {}", values.join(", ")))
+                    }
+                    Err(e) => ws.session.push_console(Stream::Stderr, format!("!! {e}")),
+                }
+                ws.console_scroll.scroll_to_bottom();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     // ------------------------------------------------------------ render
+
+    fn render_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = Theme::get(cx);
+        let (fg, muted, bg, disabled, border, accent) =
+            (t.fg, t.muted_fg, t.button_bg, t.button_disabled_fg, t.border, t.accent);
+        let state = self.session.run_state;
+        let can_start = matches!(state, RunState::Loaded | RunState::Stopped);
+        let run_label = match state {
+            RunState::Stopped => "▶ Continue (F5)",
+            RunState::Exited(_) => "▶ Run (exited)",
+            _ => "▶ Run (F5)",
+        };
+        let button = |label: &'static str, enabled: bool, action: Box<dyn gpui::Action>| {
+            div()
+                .id(label)
+                .px_2()
+                .h(px(20.))
+                .flex()
+                .items_center()
+                .rounded_sm()
+                .bg(bg)
+                .text_color(if enabled { fg } else { disabled })
+                .when(enabled, |d| {
+                    d.cursor_pointer()
+                        .hover(|d| d.bg(gpui::hsla(0., 0., 1., 0.12)))
+                        .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+                })
+                .child(label)
+        };
+        let stop = self.session.stopped.as_ref().map(|s| {
+            let name = self
+                .session
+                .stack
+                .first()
+                .map(|f| f.name.clone())
+                .unwrap_or_default();
+            format!("{name} {}:{}", short_path(&s.file), s.line)
+        });
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(px(28.))
+            .px_2()
+            .text_size(px(12.))
+            .border_b_1()
+            .border_color(border)
+            .child(button(run_label, can_start, Box::new(RunOrContinue)))
+            .child(button("↓ Step (F11)", can_start, Box::new(StepLine)))
+            .child(button("→ Next (F10)", can_start, Box::new(StepOver)))
+            .child(button("● Breakpoint (F9)", self.session.current_file.is_some(), Box::new(ToggleBreakpoint)))
+            .child(div().text_color(muted).child(state.label()))
+            .when_some(stop, |d, s| d.child(div().text_color(accent).child(s)))
+    }
+
+    fn render_eval_line(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = Theme::get(cx);
+        let (mono, fg, muted, border, panel_bg, accent) =
+            (t.mono_font.clone(), t.fg, t.muted_fg, t.border, t.panel_bg, t.accent);
+        let focused = self.eval_focus.is_focused(window);
+        let text = self.session.eval_input.clone();
+        div()
+            .id("eval-line")
+            .key_context("EvalInput")
+            .track_focus(&self.eval_focus)
+            .on_key_down(cx.listener(Self::on_eval_key))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, _, window, cx| {
+                    window.focus(&ws.eval_focus);
+                    cx.notify();
+                }),
+            )
+            .flex()
+            .items_center()
+            .h(px(24.))
+            .px_2()
+            .bg(panel_bg)
+            .border_t_1()
+            .border_color(border)
+            .font_family(mono)
+            .text_size(px(12.))
+            .cursor_text()
+            .child(div().text_color(if focused { accent } else { muted }).child("perl> "))
+            .child(div().text_color(fg).whitespace_nowrap().child(text))
+            .when(focused, |d| d.child(div().w(px(7.)).h(px(14.)).bg(fg)))
+            .when(!focused, |d| {
+                d.child(
+                    div()
+                        .pl_2()
+                        .text_color(muted)
+                        .child("ctrl-e: eval an expression (at a stop it sees the frame's lexicals)"),
+                )
+            })
+    }
 
     fn nav_rows(&self) -> Vec<NavRow> {
         let mut rows = Vec::new();
@@ -557,10 +918,22 @@ impl Workspace {
         let t = Theme::get(cx);
         let (mono, fg, gutter_fg, cop_bg, sel_bg, op_bg, border, muted) =
             (t.mono_font.clone(), t.fg, t.gutter_fg, t.cop_line_bg, t.selection_bg, t.current_op_bg, t.border, t.muted_fg);
+        let (stop_bg, bp_fg) = (t.stop_line_bg, t.breakpoint_fg);
         let src = self.session.current_source().cloned();
         let count = src.as_ref().map(|s| s.lines.len()).unwrap_or(0);
         let sel = self.session.selection_range();
         let op_line = self.session.selected_op.and_then(|id| self.session.op_line(id));
+        let stop_line = self.session.stop_line_here();
+        let bp_lines: HashSet<u32> = match &self.session.current_file {
+            Some(f) => self
+                .session
+                .breakpoints
+                .iter()
+                .filter(|b| &b.file == f)
+                .map(|b| b.line)
+                .collect(),
+            None => HashSet::new(),
+        };
         let title = match &self.session.current_file {
             Some(f) => f.clone(),
             None => "(no file)".into(),
@@ -581,7 +954,9 @@ impl Workspace {
                         for ix in range {
                             let line = ix as u32 + 1;
                             let in_sel = sel.is_some_and(|(a, b)| a <= line && line <= b);
-                            let bg = if in_sel {
+                            let bg = if stop_line == Some(line) {
+                                Some(stop_bg)
+                            } else if in_sel {
                                 Some(sel_bg)
                             } else if op_line == Some(line) {
                                 Some(op_bg)
@@ -589,6 +964,14 @@ impl Workspace {
                                 Some(cop_bg)
                             } else {
                                 None
+                            };
+                            let has_bp = bp_lines.contains(&line);
+                            let marker = if has_bp {
+                                "●"
+                            } else if stop_line == Some(line) {
+                                "▶"
+                            } else {
+                                ""
                             };
                             let text = src.lines[ix].clone();
                             out.push(
@@ -610,12 +993,38 @@ impl Workspace {
                                         ws.on_source_mouse_move(line, e, cx)
                                     }))
                                     .child(
+                                        // gutter: click toggles a breakpoint
                                         div()
-                                            .w(px(52.))
+                                            .id(("gutter", ix))
+                                            .w(px(64.))
+                                            .h_full()
                                             .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
                                             .pr_2()
-                                            .text_color(gutter_fg)
-                                            .child(div().w_full().flex().justify_end().child(line.to_string())),
+                                            .cursor_pointer()
+                                            .debug_selector(|| format!("gutter-{line}"))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |ws, _: &MouseDownEvent, _, cx| {
+                                                    ws.toggle_breakpoint(line, cx);
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(14.))
+                                                    .text_color(if has_bp { bp_fg } else { fg })
+                                                    .child(marker),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .flex()
+                                                    .justify_end()
+                                                    .text_color(gutter_fg)
+                                                    .child(line.to_string()),
+                                            ),
                                     )
                                     .child(div().text_color(fg).child(text)),
                             );
@@ -828,10 +1237,11 @@ impl Workspace {
         let s = &self.session;
         let left = s.status.clone();
         let right = format!(
-            "perl {}  worker pid {}  {:?}",
+            "perl {}  worker pid {}  {}  breakpoints {}",
             s.perl_version.as_deref().unwrap_or("?"),
             s.worker.as_ref().map(|w| w.pid).unwrap_or(0),
-            s.run_state
+            s.run_state.label(),
+            s.breakpoints.len()
         );
         div()
             .flex()
@@ -951,7 +1361,7 @@ impl Focusable for Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::get(cx);
         let (bg, fg, ui_font) = (t.bg, t.fg, t.ui_font.clone());
         div()
@@ -960,6 +1370,11 @@ impl Render for Workspace {
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::toggle_optree_mode))
             .on_action(cx.listener(Self::clear_selection))
+            .on_action(cx.listener(Self::run_or_continue))
+            .on_action(cx.listener(Self::step_line))
+            .on_action(cx.listener(Self::step_over))
+            .on_action(cx.listener(Self::toggle_breakpoint_action))
+            .on_action(cx.listener(Self::focus_eval))
             .flex()
             .flex_col()
             .size_full()
@@ -979,11 +1394,13 @@ impl Render for Workspace {
                             .flex_col()
                             .flex_1()
                             .min_w_0()
+                            .child(self.render_toolbar(cx))
                             .child(self.render_source(cx))
                             .child(self.render_truth_table(cx)),
                     )
                     .child(self.render_optree(cx)),
             )
+            .child(self.render_eval_line(window, cx))
             .child(self.render_console(cx))
             .child(self.render_status(cx))
     }

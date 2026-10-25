@@ -39,6 +39,24 @@ panel); the GUI talks to the worker over a control socket.
 | `escape` | clear the selection |
 | `ctrl-q` | quit |
 
+### Running the program (debugger)
+
+| key / mouse | action |
+|---|---|
+| click a line's gutter, or `F9` on the selected line | set / clear a breakpoint (it lands on the next line that starts a statement) |
+| `F5` | run the program; at a stop: continue |
+| `F11` | step into the next statement (from `loaded`: start and stop at the first one) |
+| `F10` | step over: next statement at the same or a shallower sub depth |
+| `ctrl-e`, type, `enter` | `eval` a perl expression in the worker; the result goes to the console. At a stop the expression sees the stopped statement's lexicals, so `$y` or `classify(1, 0)` work there |
+
+A stop highlights the line, selects its op in the OpTree and switches the
+source / OpTree to the sub it is in (anonymous and string-eval'd subs
+included: their source comes from the interpreter). The toolbar shows the
+innermost frame. Subs defined while running (string evals) appear in the
+navigator as they come. While the program runs freely the worker is inside
+`perl_run` and answers requests only at the next stop or at exit; the
+program cannot be run twice in one worker.
+
 ## Layout
 
 ```
@@ -56,7 +74,7 @@ perl that `PERL` (or `perl` on `PATH`) points to.
 
 ```sh
 cargo build                 # target/debug/perl-logicnav and perl-logicnav-worker
-cargo test --workspace      # protocol, worker (over --stdio), GUI (headless gpui test platform)
+cargo test --workspace      # protocol, worker (compile-only and debugger runs), GUI (headless gpui test platform)
 cargo run -p perl-logicnav -- examples/perl/guard.pl
 ```
 
@@ -65,8 +83,12 @@ stdin / stdout for driving it by hand.
 
 ## Status
 
-MVP: static analysis (compile only) with the truth-table view. Running
-the program with breakpoints, calling an entry sub with arguments and
-listing subs defined by string evals at run time are the next phase; the
-protocol already names those methods and the worker compiles with
-`PERLDBf_LINE | SAVESRC` so eval'd sources are kept.
+Static analysis with the truth-table view, and a debugger: breakpoints,
+run / continue / step / next, call stack, `eval` in the stopped frame,
+runtime-defined subs. The debugger is `PERLDBf_LINE` plus a Rust `DB::DB`
+XSUB in the worker: breakpoints set the breakpoint flag (`OPf_SPECIAL`) on
+the statement's COP, exactly as `perl5db.pl` does through `%DB::dbline`,
+and stepping uses `$DB::single`; nothing runs per statement otherwise.
+
+Not yet: pausing a freely running program, conditional breakpoints,
+op-level stepping, re-running without restarting, editing sources.

@@ -10,7 +10,9 @@
 //! puts the protocol on stdin / stdout instead, for driving the worker
 //! from a terminal or a test.
 
+mod calls;
 mod index;
+mod perldb;
 mod session;
 mod transport;
 

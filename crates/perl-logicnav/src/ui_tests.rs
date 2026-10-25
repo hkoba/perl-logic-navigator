@@ -10,7 +10,11 @@ use gpui::{KeyBinding, Modifiers, MouseButton, TestAppContext, VisualTestContext
 use logicnav_protocol::SubRef;
 
 use crate::theme::Theme;
-use crate::workspace::{ClearSelection, OpTreeMode, ToggleOpTreeMode, Workspace};
+use crate::session::RunState;
+use crate::workspace::{
+    ClearSelection, FocusEval, OpTreeMode, RunOrContinue, StepLine, StepOver, ToggleBreakpoint,
+    ToggleOpTreeMode, Workspace,
+};
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
@@ -48,9 +52,12 @@ fn wait_until(cx: &mut VisualTestContext, what: &str, mut cond: impl FnMut(&mut 
 const NAV_W: f32 = 280.;
 const ROW_H: f32 = 18.;
 const TITLE_H: f32 = 22.;
+const TOOLBAR_H: f32 = 28.;
 
+/// Centre of a source row: the source column has the toolbar above the
+/// panel title.
 fn source_line_y(line: u32) -> gpui::Pixels {
-    px(TITLE_H + (line as f32 - 1.) * ROW_H + ROW_H / 2.)
+    px(TOOLBAR_H + TITLE_H + (line as f32 - 1.) * ROW_H + ROW_H / 2.)
 }
 
 #[gpui::test]
@@ -155,5 +162,113 @@ fn select_if_block_shows_truth_table(cx: &mut TestAppContext) {
         let s = &ws.read(cx).session;
         assert_eq!(s.selection, None);
         assert!(s.logic.is_none());
+    });
+}
+
+/// Gutter click → breakpoint, F5 → stop, `perl>` eval of a lexical,
+/// F10 → next line, F5 → exit.
+#[gpui::test]
+fn breakpoint_stop_eval_and_step(cx: &mut TestAppContext) {
+    // SAFETY: single-threaded test setup before the worker is spawned
+    unsafe { std::env::set_var("LOGICNAV_WORKER", worker_binary()) };
+    let script = workspace_root().join("examples/perl/guard.pl").to_string_lossy().into_owned();
+
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        Theme::install(cx);
+        cx.bind_keys([
+            KeyBinding::new("f5", RunOrContinue, Some("Workspace")),
+            KeyBinding::new("f10", StepOver, Some("Workspace")),
+            KeyBinding::new("f11", StepLine, Some("Workspace")),
+            KeyBinding::new("f9", ToggleBreakpoint, Some("Workspace")),
+            KeyBinding::new("ctrl-e", FocusEval, Some("Workspace")),
+            KeyBinding::new("escape", ClearSelection, Some("Workspace")),
+        ]);
+    });
+    // classify(1, 1) reaches the `if ($y)` block
+    let args = vec![script.clone(), "1".into(), "1".into()];
+    let (ws, cx) = cx.add_window_view(|_, cx| Workspace::new(args, cx));
+    cx.update(|window, cx| {
+        let h = ws.read(cx).focus_handle_for_test();
+        window.focus(&h);
+    });
+    wait_until(cx, "the program to load", |cx| {
+        cx.update(|_, cx| {
+            let s = &ws.read(cx).session;
+            s.current_source().is_some() && !s.subs.is_empty() && s.ir.is_some() && s.run_state == RunState::Loaded
+        })
+    });
+
+    // click the gutter of line 10 (`note();`)
+    let g10 = cx.debug_bounds("gutter-10").expect("gutter of line 10 laid out");
+    let p = point(g10.left() + px(20.), source_line_y(10));
+    assert!(g10.contains(&p), "gutter click point {p:?} in {g10:?}");
+    cx.simulate_mouse_down(p, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(p, MouseButton::Left, Modifiers::default());
+    wait_until(cx, "the breakpoint", |cx| cx.update(|_, cx| !ws.read(cx).session.breakpoints.is_empty()));
+    cx.update(|_, cx| {
+        let s = &ws.read(cx).session;
+        assert_eq!(s.breakpoints[0].line, 10);
+        assert_eq!(s.breakpoints[0].file, script);
+        assert_eq!(s.selection, None, "a gutter click does not select the line");
+    });
+    // F9 on the selected line toggles too: select line 13, F9, F9
+    cx.simulate_click(point(px(NAV_W + 200.), source_line_y(13)), Modifiers::default());
+    cx.simulate_keystrokes("f9");
+    wait_until(cx, "the second breakpoint", |cx| cx.update(|_, cx| ws.read(cx).session.breakpoints.len() == 2));
+    cx.simulate_keystrokes("f9");
+    wait_until(cx, "its removal", |cx| cx.update(|_, cx| ws.read(cx).session.breakpoints.len() == 1));
+    cx.simulate_keystrokes("escape");
+
+    // run → stop at the breakpoint, in classify, with the stack
+    cx.simulate_keystrokes("f5");
+    wait_until(cx, "the stop", |cx| cx.update(|_, cx| ws.read(cx).session.run_state == RunState::Stopped));
+    wait_until(cx, "the stack and IR", |cx| {
+        cx.update(|_, cx| {
+            let s = &ws.read(cx).session;
+            !s.stack.is_empty() && s.ir.as_ref().is_some_and(|ir| ir.sub_ref == SubRef::Named { name: "main::classify".into() })
+        })
+    });
+    cx.update(|_, cx| {
+        let s = &ws.read(cx).session;
+        let st = s.stopped.as_ref().expect("stopped params");
+        assert_eq!((st.line, st.depth), (10, 1));
+        assert_eq!(s.current_sub, Some(SubRef::Named { name: "main::classify".into() }));
+        assert_eq!(s.stop_line_here(), Some(10));
+        assert_eq!(s.stack.len(), 2);
+        assert_eq!(s.stack[1].name, "main");
+        assert_eq!(s.selected_op.and_then(|id| s.op_line(id)), Some(10), "the stopped statement's op is selected");
+        assert!(s.console.iter().any(|(_, l)| l.as_ref() == "log: go"), "program output before the stop: {:?}", s.console);
+    });
+
+    // eval `$y` in the stopped frame
+    cx.simulate_keystrokes("ctrl-e");
+    cx.simulate_input("$y + 41");
+    cx.update(|_, cx| assert_eq!(ws.read(cx).session.eval_input, "$y + 41"));
+    cx.simulate_keystrokes("enter");
+    wait_until(cx, "the eval result", |cx| {
+        cx.update(|_, cx| ws.read(cx).session.console.iter().any(|(_, l)| l.as_ref() == "=> 42"))
+    });
+    cx.update(|_, cx| assert_eq!(ws.read(cx).session.eval_input, ""));
+    // escape leaves the input; F10 steps over note() to line 11
+    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes("f10");
+    wait_until(cx, "the next stop", |cx| {
+        cx.update(|_, cx| ws.read(cx).session.stopped.as_ref().is_some_and(|s| s.line == 11))
+    });
+    cx.update(|_, cx| {
+        let s = &ws.read(cx).session;
+        assert_eq!(s.run_state, RunState::Stopped);
+        assert_eq!(s.stop_line_here(), Some(11));
+    });
+
+    // continue to the end
+    cx.simulate_keystrokes("f5");
+    wait_until(cx, "the exit", |cx| cx.update(|_, cx| matches!(ws.read(cx).session.run_state, RunState::Exited(_))));
+    cx.update(|_, cx| {
+        let s = &ws.read(cx).session;
+        assert_eq!(s.run_state, RunState::Exited(0));
+        assert!(s.stopped.is_none());
+        assert!(s.console.iter().any(|(_, l)| l.as_ref() == "both"), "{:?}", s.console);
     });
 }

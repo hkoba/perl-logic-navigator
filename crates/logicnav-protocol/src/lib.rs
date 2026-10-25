@@ -57,15 +57,30 @@ pub enum Call {
     MainIr,
     LogicRange(LogicRangeParams),
     Shutdown,
-    // --- debugger (phase 5); accepted by the protocol, not yet served ---
+    // --- debugger -------------------------------------------------------
+    // While the program runs freely the worker is inside `perl_run` and
+    // reads no requests; they queue until the next `stopped` or `exited`.
+    /// Start `perl_run`. Answered at once; `exited` follows when the
+    /// program ends. Once per worker.
     Run,
+    /// Resume from a stop until the next breakpoint.
     Continue,
+    /// Resume (or start, when not yet running) and stop at the next
+    /// statement, entering subs.
     StepLine,
+    /// Resume (or start) and stop at the next statement at the same or a
+    /// shallower sub depth.
     StepOver,
+    /// Place a breakpoint on `line` of `file`, or on the next line of it
+    /// that holds a statement.
     SetBreakpoint(BreakpointParams),
     ClearBreakpoint(ClearBreakpointParams),
+    /// Call a named sub with arguments given as perl expressions.
     CallSub(CallSubParams),
+    /// `eval` a string. At a stop it sees the lexicals of the stopped
+    /// statement (like the perl debugger's own `eval`).
     EvalString(EvalStringParams),
+    /// The call stack at a stop, innermost frame first.
     Stack,
 }
 
@@ -362,7 +377,22 @@ pub struct StoppedParams {
 pub enum StopReason {
     Breakpoint,
     Step,
+    /// First statement of the program (started with a step).
     Entry,
+}
+
+/// One frame of the call stack (result of `stack`, innermost first).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StackFrame {
+    /// Number of sub frames below this one (`0` for the main program).
+    pub depth: u32,
+    /// `Pkg::name`, `sub {...}`, `(eval)` or `main`.
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_ref: Option<SubRef>,
+    /// Where this frame currently is (for outer frames: the call site).
+    pub file: String,
+    pub line: u32,
 }
 
 #[cfg(test)]

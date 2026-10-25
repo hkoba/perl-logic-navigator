@@ -175,7 +175,8 @@ fn guard_pl_end_to_end() {
     assert_eq!(lr3.target, SubRef::Main);
     assert!(!lr3.range.tail);
 
-    assert!(w.call(Call::Run).unwrap_err().contains("not implemented"));
+    // the debugger is exercised in tests/debugger.rs; here the program never runs
+    assert!(w.call(Call::Continue).unwrap_err().contains("not stopped"));
     assert_eq!(w.call(Call::Shutdown).unwrap(), json!(null));
     let status = w.child.wait().expect("wait");
     assert!(status.success());

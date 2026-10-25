@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui::SharedString;
-use logicnav_protocol::{FileInfo, IrResult, LogicRangeResult, SubInfo, SubRef};
+use logicnav_protocol::{FileInfo, IrResult, LogicRangeResult, StackFrame, StoppedParams, SubInfo, SubRef};
 
 use crate::worker_client::{Stream, WorkerClient};
 
@@ -14,16 +14,37 @@ pub struct SourceText {
     pub cop_lines: HashSet<u32>,
 }
 
-/// `Running` / `Stopped` are set by the debugger events (phase 5).
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunState {
     Idle,
+    /// Compiled; `perl_run` not started.
     Loaded,
+    /// Inside `perl_run`; the worker answers only at the next stop.
     Running,
     Stopped,
     Exited(i32),
     Gone,
+}
+
+impl RunState {
+    pub fn label(&self) -> String {
+        match self {
+            RunState::Idle => "starting".into(),
+            RunState::Loaded => "loaded".into(),
+            RunState::Running => "running".into(),
+            RunState::Stopped => "stopped".into(),
+            RunState::Exited(c) => format!("exited {c}"),
+            RunState::Gone => "worker gone".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Breakpoint {
+    pub id: u64,
+    pub file: String,
+    /// The line the worker put it on (snapped to a statement).
+    pub line: u32,
 }
 
 pub struct Session {
@@ -46,6 +67,12 @@ pub struct Session {
     pub logic: Option<Result<LogicRangeResult, String>>,
     pub selected_op: Option<u32>,
     pub console: Vec<(Stream, SharedString)>,
+    pub breakpoints: Vec<Breakpoint>,
+    /// The current stop, while `run_state == Stopped`.
+    pub stopped: Option<StoppedParams>,
+    pub stack: Vec<StackFrame>,
+    /// Text in the `perl>` input line.
+    pub eval_input: String,
 }
 
 impl Session {
@@ -67,7 +94,21 @@ impl Session {
             logic: None,
             selected_op: None,
             console: Vec::new(),
+            breakpoints: Vec::new(),
+            stopped: None,
+            stack: Vec::new(),
+            eval_input: String::new(),
         }
+    }
+
+    pub fn breakpoint_at(&self, file: &str, line: u32) -> Option<&Breakpoint> {
+        self.breakpoints.iter().find(|b| b.file == file && b.line == line)
+    }
+
+    /// The stop line, if it is in the current file.
+    pub fn stop_line_here(&self) -> Option<u32> {
+        let s = self.stopped.as_ref()?;
+        (self.current_file.as_deref() == Some(s.file.as_str())).then_some(s.line)
     }
 
     pub fn selection_range(&self) -> Option<(u32, u32)> {

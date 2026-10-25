@@ -12,9 +12,10 @@ pub struct AnonEntry {
     pub cv: Cv,
     pub file: Option<String>,
     pub lines: Option<(u32, u32)>,
-    /// The sub (or main) whose tree holds the `anoncode` constant.
+    /// The sub (or main) whose tree holds the `anoncode` constant, when
+    /// the sub was met while capturing (not when met on the call stack).
     #[allow(dead_code)]
-    pub parent: SubRef,
+    pub parent: Option<SubRef>,
 }
 
 #[derive(Default)]
@@ -23,9 +24,52 @@ pub struct Index {
     pub anon: HashMap<usize, AnonEntry>,
 }
 
+/// The worker's own `DB::DB` is not a sub of the program.
+fn is_debugger_hook(s: &SubInfo) -> bool {
+    s.package == "DB" && s.name == "DB"
+}
+
 impl Index {
     pub fn refresh(&mut self, perl: &Perl) {
         self.subs = subs::list_subs(perl);
+    }
+
+    /// Re-list the subs; what changed since the previous listing, if
+    /// anything (subs defined by code run since, e.g. string evals).
+    pub fn refresh_diff(&mut self, perl: &Perl) -> Option<(Vec<proto::SubInfo>, Vec<SubRef>)> {
+        let old = std::mem::take(&mut self.subs);
+        self.subs = subs::list_subs(perl);
+        let key = |s: &SubInfo| (s.qualified_name(), s.cv_addr);
+        let old_keys: std::collections::HashSet<_> = old.iter().map(key).collect();
+        let new_keys: std::collections::HashSet<_> = self.subs.iter().map(key).collect();
+        let added: Vec<proto::SubInfo> = self
+            .subs
+            .iter()
+            .filter(|s| !old_keys.contains(&key(s)) && !is_debugger_hook(s))
+            .map(Index::sub_info)
+            .collect();
+        let removed: Vec<SubRef> = old
+            .iter()
+            .filter(|s| !new_keys.contains(&key(s)) && !is_debugger_hook(s))
+            .map(|s| SubRef::Named {
+                name: s.qualified_name(),
+            })
+            .collect();
+        if added.is_empty() && removed.is_empty() {
+            None
+        } else {
+            Some((added, removed))
+        }
+    }
+
+    /// Remember an anonymous sub met on the call stack.
+    pub fn remember_anon(&mut self, cv: Cv, file: Option<String>, lines: Option<(u32, u32)>) {
+        self.anon.entry(cv.as_ptr() as usize).or_insert(AnonEntry {
+            cv,
+            file,
+            lines,
+            parent: None,
+        });
     }
 
     pub fn sub_info(s: &SubInfo) -> proto::SubInfo {
@@ -61,7 +105,7 @@ impl Index {
                         cv: *cv,
                         file: info.file.clone(),
                         lines: info.lines,
-                        parent: parent.clone(),
+                        parent: Some(parent.clone()),
                     },
                 );
                 (

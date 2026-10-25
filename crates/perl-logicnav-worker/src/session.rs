@@ -1,8 +1,15 @@
 //! Request dispatch over one embedded interpreter.
 //!
-//! State machine: `Unloaded` → (`load`) → `Loaded`. The debugger states
-//! (`Running` / `Stopped` / `Exited`) come with phase 5; until then the
-//! debugger methods answer with an error.
+//! ```text
+//! Unloaded --load--> Loaded --run / step--> Running <--continue / step-- Stopped
+//!                                             |  ^-- DB::DB ------------'
+//!                                             '--perl_run returns--> Exited
+//! ```
+//!
+//! Requests are read by [`Session::serve`] from the top level and, while
+//! the program is stopped, by the same loop nested inside `DB::DB` (see
+//! `perldb.rs`). A `continue` / `step` answers, then returns from the
+//! nested loop so perl goes on.
 
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -11,14 +18,51 @@ use inspect_capture::dbsrc;
 use inspect_core::passes::{self, logic};
 use libperl_rs::{Cv, Op, Perl, perl_call};
 use logicnav_protocol::{
-    Call, FileInfo, HelloResult, IrResult, LoadParams, LoadResult, LogLevel, LogicRangeParams,
-    LogicRangeResult, PROTOCOL_VERSION, PerlInfo, Request, Response, SourceOrigin, SourceParams,
-    SourceResult, SubRef, SubsParams,
+    BreakpointParams, BreakpointResult, Call, ClearBreakpointParams, EventKind, FileInfo,
+    HelloResult, IrResult, LoadParams, LoadResult, LogLevel, LogicRangeParams, LogicRangeResult,
+    PROTOCOL_VERSION, PerlInfo, Request, Response, SourceOrigin, SourceParams, SourceResult,
+    StopReason, StoppedParams, SubRef, SubsParams,
 };
 use serde_json::Value;
 
+use crate::calls;
 use crate::index::Index;
+use crate::perldb;
 use crate::transport::Transport;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Unloaded,
+    /// `perl_parse` done with this return code (0 = compiled).
+    Loaded(i32),
+    Running,
+    Stopped,
+    Exited(i32),
+}
+
+/// What the serve loop does after answering a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum After {
+    Nothing,
+    /// Call `perl_run`.
+    Run,
+    /// Return from the nested loop into perl.
+    Resume,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Line,
+    /// Stop at the next statement whose sub depth is at most this.
+    Over(u32),
+}
+
+struct Breakpoint {
+    id: u64,
+    file: String,
+    line: u32,
+    op: *mut libperl_rs::OP,
+}
 
 pub struct Session {
     /// perl's arguments from the worker's command line (after `--`).
@@ -27,6 +71,13 @@ pub struct Session {
     perl: Option<Perl>,
     main_file: Option<String>,
     index: Index,
+    phase: Phase,
+    after: After,
+    breakpoints: Vec<Breakpoint>,
+    next_breakpoint: u64,
+    step: Option<Step>,
+    /// The program was started with a step: the first stop is `entry`.
+    entry_pending: bool,
 }
 
 impl Session {
@@ -37,12 +88,31 @@ impl Session {
             perl: None,
             main_file: None,
             index: Index::default(),
+            phase: Phase::Unloaded,
+            after: After::Nothing,
+            breakpoints: Vec::new(),
+            next_breakpoint: 1,
+            step: None,
+            entry_pending: false,
         }
     }
 
     /// Serve requests until `shutdown` or EOF.
     pub fn serve(&mut self) {
-        while let Some(line) = self.transport.recv() {
+        self.serve_loop(false);
+    }
+
+    /// `nested`: called from `DB::DB` while the program is stopped; a
+    /// resume returns to perl, and losing the GUI ends the process (the
+    /// perl frames above cannot be unwound).
+    fn serve_loop(&mut self, nested: bool) {
+        loop {
+            let Some(line) = self.transport.recv() else {
+                if nested {
+                    std::process::exit(0);
+                }
+                return;
+            };
             if line.trim().is_empty() {
                 continue;
             }
@@ -67,11 +137,26 @@ impl Session {
                     result: Some(v),
                     error: None,
                 },
-                Err(e) => Response::err(req.id, e),
+                Err(e) => {
+                    self.after = After::Nothing;
+                    Response::err(req.id, e)
+                }
             };
             self.transport.respond(resp);
             if shutdown {
-                break;
+                if nested {
+                    std::process::exit(0);
+                }
+                return;
+            }
+            match std::mem::replace(&mut self.after, After::Nothing) {
+                After::Nothing => {}
+                After::Run => self.run_program(),
+                After::Resume => {
+                    if nested {
+                        return;
+                    }
+                }
             }
         }
     }
@@ -107,21 +192,208 @@ impl Session {
             Call::MainIr => ok(self.ir(SubRef::Main)?),
             Call::LogicRange(p) => ok(self.logic_range(p)?),
             Call::Shutdown => ok(Value::Null),
-            Call::Run
-            | Call::Continue
-            | Call::StepLine
-            | Call::StepOver
-            | Call::SetBreakpoint(_)
-            | Call::ClearBreakpoint(_)
-            | Call::CallSub(_)
-            | Call::EvalString(_)
-            | Call::Stack => Err("not implemented yet (debugger phase)".into()),
+            Call::Run => {
+                self.require_startable()?;
+                self.after = After::Run;
+                ok(Value::Null)
+            }
+            Call::Continue => {
+                let perl = self.require_stopped()?;
+                perldb::set_single(perl, 0);
+                self.step = None;
+                self.after = After::Resume;
+                ok(Value::Null)
+            }
+            Call::StepLine => {
+                self.start_step(Step::Line)?;
+                ok(Value::Null)
+            }
+            Call::StepOver => {
+                let depth = self.perl.as_ref().map(perldb::sub_depth).unwrap_or(0);
+                self.start_step(Step::Over(depth))?;
+                ok(Value::Null)
+            }
+            Call::SetBreakpoint(p) => ok(self.set_breakpoint(p)?),
+            Call::ClearBreakpoint(p) => ok(self.clear_breakpoint(p)?),
+            Call::CallSub(p) => {
+                let perl = self.require_callable()?;
+                let r = calls::call_sub(perl, &p.name, &p.args)?;
+                self.after_perl_call();
+                ok(r)
+            }
+            Call::EvalString(p) => {
+                let perl = self.require_callable()?;
+                let r = calls::eval_string(perl, &p.code);
+                self.after_perl_call();
+                ok(r)
+            }
+            Call::Stack => {
+                let perl = self.perl.as_ref().ok_or("program not loaded (send `load` first)")?;
+                ok(perldb::stack(perl, &mut self.index))
+            }
         }
     }
 
     fn perl(&self) -> Result<&Perl, String> {
         self.perl.as_ref().ok_or_else(|| "program not loaded (send `load` first)".to_string())
     }
+
+    // ---------------------------------------------------------- debugger
+
+    fn require_startable(&self) -> Result<&Perl, String> {
+        match self.phase {
+            Phase::Unloaded => Err("program not loaded (send `load` first)".into()),
+            Phase::Loaded(0) => self.perl(),
+            Phase::Loaded(rc) => Err(format!("the program did not compile (perl_parse rc={rc})")),
+            Phase::Running | Phase::Stopped => Err("the program is already running".into()),
+            Phase::Exited(_) => Err("the program has exited; start a new worker to run it again".into()),
+        }
+    }
+
+    fn require_stopped(&self) -> Result<&Perl, String> {
+        match self.phase {
+            Phase::Stopped => self.perl(),
+            _ => Err("the program is not stopped".into()),
+        }
+    }
+
+    /// Calls into the program are possible whenever the interpreter is
+    /// not busy running it: compiled, stopped, or finished.
+    fn require_callable(&self) -> Result<&Perl, String> {
+        match self.phase {
+            Phase::Unloaded => Err("program not loaded (send `load` first)".into()),
+            Phase::Loaded(rc) if rc != 0 => Err(format!("the program did not compile (perl_parse rc={rc})")),
+            Phase::Running => Err("the program is running".into()),
+            _ => self.perl(),
+        }
+    }
+
+    fn start_step(&mut self, step: Step) -> Result<(), String> {
+        match self.phase {
+            Phase::Stopped => {
+                let perl = self.perl()?;
+                perldb::set_single(perl, 1);
+                self.step = Some(step);
+                self.after = After::Resume;
+            }
+            _ => {
+                let perl = self.require_startable()?;
+                perldb::set_single(perl, 1);
+                self.step = Some(step);
+                self.entry_pending = true;
+                self.after = After::Run;
+            }
+        }
+        Ok(())
+    }
+
+    /// `perl_run`, with `DB::DB` reporting to this session.
+    fn run_program(&mut self) {
+        let Some(my_perl) = self.perl.as_ref().map(|p| p.as_ptr()) else { return };
+        self.phase = Phase::Running;
+        perldb::set_session(self as *mut Session);
+        let rc = unsafe { libperl_rs::perl_run(my_perl) };
+        perldb::set_session(std::ptr::null_mut());
+        self.phase = Phase::Exited(rc);
+        self.step = None;
+        self.entry_pending = false;
+        if let Some(perl) = &self.perl {
+            perldb::flush_stdio(perl);
+        }
+        self.notify_sub_changes();
+        self.transport.event(EventKind::Exited { code: rc });
+    }
+
+    /// `DB::DB`: decide whether this statement is a stop; if so, serve
+    /// requests until a resume.
+    pub(crate) fn on_dbstate(&mut self, perl: &Perl) {
+        let cop = libperl_rs::PL_curcop!(perl.as_ptr()) as *const libperl_rs::OP;
+        let depth = perldb::sub_depth(perl);
+        let reason = if perldb::has_break_flag(cop) {
+            Some(StopReason::Breakpoint)
+        } else {
+            match self.step {
+                Some(Step::Line) => Some(StopReason::Step),
+                Some(Step::Over(d)) if depth <= d => Some(StopReason::Step),
+                Some(Step::Over(_)) => None,
+                // the program set $DB::single itself
+                None if perldb::single(perl) != 0 => Some(StopReason::Step),
+                None => None,
+            }
+        };
+        let Some(mut reason) = reason else { return };
+        if self.entry_pending {
+            reason = StopReason::Entry;
+            self.entry_pending = false;
+        }
+        self.step = None;
+        perldb::set_single(perl, 0);
+        perldb::flush_stdio(perl);
+        self.phase = Phase::Stopped;
+        self.notify_sub_changes();
+        let (file, line) = perldb::current_position(perl);
+        let sub_ref = perldb::current_cv(perl)
+            .and_then(|cv| perldb::describe_cv(perl, &mut self.index, cv).0);
+        self.transport.event(EventKind::Stopped(StoppedParams {
+            reason,
+            file,
+            line,
+            sub_ref,
+            depth,
+        }));
+        self.serve_loop(true);
+        self.phase = Phase::Running;
+    }
+
+    fn after_perl_call(&mut self) {
+        if let Some(perl) = &self.perl {
+            perldb::flush_stdio(perl);
+        }
+        self.notify_sub_changes();
+    }
+
+    /// Tell the GUI about subs that appeared or disappeared.
+    fn notify_sub_changes(&mut self) {
+        let Some(perl) = self.perl.as_ref() else { return };
+        if let Some((added, removed)) = self.index.refresh_diff(perl) {
+            self.transport.event(EventKind::NewSubs { added, removed });
+        }
+    }
+
+    fn set_breakpoint(&mut self, p: BreakpointParams) -> Result<BreakpointResult, String> {
+        let perl = self.require_callable()?;
+        let (line, op) = perldb::line_cop(perl, &p.file, p.line)
+            .ok_or_else(|| format!("no statement at or after {}:{}", p.file, p.line))?;
+        if let Some(b) = self.breakpoints.iter().find(|b| b.op == op) {
+            return Ok(BreakpointResult { id: b.id, line: b.line });
+        }
+        perldb::set_break_flag(op, true);
+        let id = self.next_breakpoint;
+        self.next_breakpoint += 1;
+        self.breakpoints.push(Breakpoint {
+            id,
+            file: p.file,
+            line,
+            op,
+        });
+        Ok(BreakpointResult { id, line })
+    }
+
+    fn clear_breakpoint(&mut self, p: ClearBreakpointParams) -> Result<Value, String> {
+        let pos = self
+            .breakpoints
+            .iter()
+            .position(|b| b.id == p.id)
+            .ok_or_else(|| format!("no breakpoint {}", p.id))?;
+        let b = self.breakpoints.remove(pos);
+        if !self.breakpoints.iter().any(|o| o.op == b.op) {
+            perldb::set_break_flag(b.op, false);
+        }
+        let _ = &b.file;
+        Ok(Value::Null)
+    }
+
+    // ------------------------------------------------------------ loading
 
     fn load(&mut self, p: LoadParams) -> Result<LoadResult, String> {
         if self.perl.is_some() {
@@ -155,8 +427,10 @@ impl Session {
         };
         self.main_file = main_file.clone();
         self.perl = Some(perl);
+        self.phase = Phase::Loaded(rc);
         let files = if rc == 0 {
             let perl = self.perl.as_ref().expect("just set");
+            perldb::install(perl);
             self.index.refresh(perl);
             self.files()?
         } else {
@@ -263,7 +537,7 @@ impl Session {
             .subs
             .iter()
             .filter(|s| p.file.as_deref().is_none_or(|f| s.file.as_deref() == Some(f)))
-            // the empty DB::DB from the worker's own debugger preamble
+            // the worker's own DB::DB
             .filter(|s| !(s.package == "DB" && s.name == "DB"))
             .map(Index::sub_info)
             .collect())
