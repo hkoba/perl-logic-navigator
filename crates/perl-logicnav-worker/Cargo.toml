@@ -1,0 +1,20 @@
+[package]
+name = "perl-logicnav-worker"
+description = "perl-logicnav's embedded-perl process: compiles the program, serves op trees, sources and truth tables"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+logicnav-protocol = { path = "../logicnav-protocol" }
+inspect-core = { path = "../../../perl-LibPerlRs-Inspect/crates/inspect-core" }
+inspect-capture = { path = "../../../perl-LibPerlRs-Inspect/crates/inspect-capture" }
+# Must match the libperl-rs that inspect-capture uses (libperl-sys links once)
+libperl-rs = "0.4.5"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[build-dependencies]
+libperl-config = "0.3.3"
