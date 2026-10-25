@@ -71,7 +71,13 @@ fn main() {
             .ok();
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
-                cx.quit();
+                // Not directly: on X11 the platform client is still
+                // borrowed while it delivers the close, and `quit`
+                // borrows it again ("RefCell already borrowed").
+                cx.spawn(async move |cx| {
+                    cx.update(|cx| cx.quit()).ok();
+                })
+                .detach();
             }
         })
         .detach();
