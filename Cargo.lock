@@ -3311,9 +3311,9 @@ dependencies = [
 
 [[package]]
 name = "libperl-rs"
-version = "0.4.5"
+version = "0.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d2b41d7bf4cf7923fce391986b871eabfc0f01be257564acf6403a6fc5aab47"
+checksum = "44f19e028090360aca10b12ed2ba14d448f47573331a80df24531be3c70682e1"
 dependencies = [
  "libperl-config",
  "libperl-macros",

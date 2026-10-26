@@ -281,9 +281,8 @@ fn breakpoints_steps_and_evals() {
     assert_eq!(out, "log: go\nnote\nboth\n0\n", "classify(1,1), then the anonymous sub; call_sub of classify(0) printed nothing");
 }
 
-/// `$0 = ...` rewrites the process title through `PL_origargv[0]`, which
-/// libperl-rs leaves dangling after `perl_parse`; the worker disarms that
-/// by pinning `PL_origalen` at 1, and the SV still takes the value.
+/// `$0 = ...` rewrites the process title through `PL_origargv[0]`;
+/// libperl-rs < 0.4.6 left that dangling after `perl_parse` (segfault).
 #[test]
 fn assigning_dollar_zero_does_not_crash() {
     let mut w = Worker::start(&["-e", r#"my $str = "foo" x 50; $0 = $str; print "0=$0\n";"#]);

@@ -11,7 +11,7 @@ logicnav-protocol = { path = "../logicnav-protocol" }
 inspect-core = { path = "../../../perl-LibPerlRs-Inspect/crates/inspect-core" }
 inspect-capture = { path = "../../../perl-LibPerlRs-Inspect/crates/inspect-capture" }
 # Must match the libperl-rs that inspect-capture uses (libperl-sys links once)
-libperl-rs = "0.4.5"
+libperl-rs = "0.4.6"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
