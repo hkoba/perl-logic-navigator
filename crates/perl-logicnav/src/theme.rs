@@ -25,6 +25,7 @@ pub struct Theme {
     pub breakpoint_fg: Hsla,
     pub button_bg: Hsla,
     pub button_disabled_fg: Hsla,
+    pub scrollbar: Hsla,
 }
 
 impl Global for Theme {}
@@ -77,6 +78,7 @@ impl Theme {
             breakpoint_fg: hsla(0.0, 0.8, 0.62, 1.),
             button_bg: rgb(0x3a3a50).into(),
             button_disabled_fg: rgb(0x5e5e6a).into(),
+            scrollbar: hsla(0., 0., 1., 0.4),
         });
     }
 

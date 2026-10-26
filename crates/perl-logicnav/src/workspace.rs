@@ -8,9 +8,9 @@ use std::time::Duration;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    App, Context, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ScrollHandle, ScrollStrategy, SharedString, Task, UniformListScrollHandle,
-    Window, actions, div, prelude::*, px, uniform_list,
+    App, Context, Div, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ScrollHandle, ScrollStrategy, SharedString, Task,
+    UniformListScrollHandle, Window, actions, div, prelude::*, px, uniform_list,
 };
 use logicnav_protocol::{
     BreakpointParams, BreakpointResult, Call, CallSubResult, ClearBreakpointParams,
@@ -19,6 +19,7 @@ use logicnav_protocol::{
     StackFrame, StoppedParams, SubInfo, SubIrParams, SubRef, SubsParams,
 };
 
+use crate::scrollbar::{self, ScrollbarDrag};
 use crate::session::{Breakpoint, RunState, Session, SourceText};
 use crate::theme::Theme;
 use crate::util::{self, OpRow};
@@ -37,7 +38,9 @@ actions!(
         /// Toggle a breakpoint on the selected (or stopped) line.
         ToggleBreakpoint,
         /// Put the cursor in the `perl>` line.
-        FocusEval
+        FocusEval,
+        /// Put the cursor in the navigator's filter box.
+        FocusNavFilter
     ]
 );
 
@@ -52,6 +55,9 @@ pub struct Workspace {
     focus: FocusHandle,
     /// The `perl>` input line.
     eval_focus: FocusHandle,
+    nav_filter_focus: FocusHandle,
+    /// A scrollbar thumb being dragged.
+    scrollbar_drag: Option<ScrollbarDrag>,
     source_scroll: UniformListScrollHandle,
     nav_scroll: UniformListScrollHandle,
     optree_scroll: UniformListScrollHandle,
@@ -81,6 +87,8 @@ impl Workspace {
             session,
             focus: cx.focus_handle(),
             eval_focus: cx.focus_handle(),
+            nav_filter_focus: cx.focus_handle(),
+            scrollbar_drag: None,
             source_scroll: UniformListScrollHandle::new(),
             nav_scroll: UniformListScrollHandle::new(),
             optree_scroll: UniformListScrollHandle::new(),
@@ -653,30 +661,96 @@ impl Workspace {
     }
 
     fn on_eval_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let ks = &e.keystroke;
-        match ks.key.as_str() {
-            "enter" => self.submit_eval(cx),
-            "backspace" => {
-                self.session.eval_input.pop();
-            }
-            "escape" => {
-                window.focus(&self.focus);
-            }
-            _ => {
-                let plain = !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform;
-                let typed = ks.key_char.clone().or_else(|| match ks.key.as_str() {
-                    "space" if plain => Some(" ".into()),
-                    k if plain && k.chars().count() == 1 => Some(k.to_string()),
-                    _ => None,
-                });
-                match typed {
-                    Some(t) => self.session.eval_input.push_str(&t),
-                    None => return, // not ours: let key bindings see it
-                }
-            }
+        match line_edit(&mut self.session.eval_input, e) {
+            LineEdit::Submit => self.submit_eval(cx),
+            LineEdit::Escape => window.focus(&self.focus),
+            LineEdit::Changed => {}
+            LineEdit::Ignored => return, // not ours: let key bindings see it
         }
         cx.stop_propagation();
         cx.notify();
+    }
+
+    fn focus_nav_filter(&mut self, _: &FocusNavFilter, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.nav_filter_focus);
+        cx.notify();
+    }
+
+    fn on_nav_filter_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match line_edit(&mut self.session.nav_filter, e) {
+            LineEdit::Submit => window.focus(&self.focus),
+            LineEdit::Escape => {
+                // first escape clears, second leaves
+                if self.session.nav_filter.is_empty() {
+                    window.focus(&self.focus);
+                } else {
+                    self.session.nav_filter.clear();
+                }
+            }
+            LineEdit::Changed => {}
+            LineEdit::Ignored => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    // -------------------------------------------------------- scrollbars
+
+    /// Wrap a scrolled element (sized `size_full`) with its scrollbar.
+    fn with_scrollbar(
+        &self,
+        inner: impl IntoElement,
+        handle: ScrollHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let color = Theme::get(cx).scrollbar;
+        let active = self.scrollbar_drag.is_some();
+        // The bar is drawn from the previous layout; if this frame's layout
+        // changes the content or viewport, draw once more.
+        let before = scrollbar::snapshot(&handle);
+        let h2 = handle.clone();
+        cx.on_next_frame(window, move |_, _, cx| {
+            if scrollbar::snapshot(&h2) != before {
+                cx.notify();
+            }
+        });
+        let h = handle.clone();
+        let bar = scrollbar::render(&handle, color, active).map(|bar| {
+            bar.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |ws, e: &MouseDownEvent, _, cx| {
+                    ws.scrollbar_drag = scrollbar::begin(&h, e.position);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+        });
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            // keep the thumb in step with wheel scrolling
+            .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
+            .child(inner)
+            .children(bar)
+    }
+
+    fn on_root_mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(d) = &self.scrollbar_drag {
+            if e.pressed_button == Some(MouseButton::Left) {
+                d.update(e.position.y);
+            } else {
+                self.scrollbar_drag = None;
+            }
+            cx.notify();
+        }
+    }
+
+    fn on_root_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.scrollbar_drag.take().is_some() {
+            cx.notify();
+        }
     }
 
     /// `eval` the input line in the worker; the result goes to the console.
@@ -809,22 +883,43 @@ impl Workspace {
             })
     }
 
-    fn nav_rows(&self) -> Vec<NavRow> {
+    /// Files and subs for the navigator: library files only when
+    /// `show_libs`, and only what matches `nav_filter` (a file label match
+    /// keeps all of the file's subs).
+    pub(crate) fn nav_rows(&self) -> Vec<NavRow> {
+        let needle = self.session.nav_filter.trim().to_lowercase();
+        let matches = |s: &str| needle.is_empty() || s.to_lowercase().contains(&needle);
         let mut rows = Vec::new();
-        let mut files: Vec<&FileInfo> = self.session.files.iter().collect();
+        let mut files: Vec<&FileInfo> = self
+            .session
+            .files
+            .iter()
+            .filter(|f| f.is_main || self.session.show_libs || !f.kind.is_library())
+            .collect();
         files.sort_by_key(|f| (!f.is_main, f.inc_key.is_some(), f.path.clone()));
         for f in files {
-            let mut subs: Vec<&SubInfo> = self.session.subs_in(&f.path).filter(|s| !s.xsub).collect();
+            let label = f.inc_key.clone().unwrap_or_else(|| short_path(&f.path));
+            let file_matches = matches(&label) || matches(&f.path);
+            let mut subs: Vec<&SubInfo> = self
+                .session
+                .subs_in(&f.path)
+                .filter(|s| !s.xsub && (file_matches || matches(&s.name)))
+                .collect();
             subs.sort_by_key(|s| (s.lines.map(|l| l.0).unwrap_or(0), s.name.clone()));
-            if !f.is_main && subs.is_empty() {
+            let keep = if needle.is_empty() {
+                f.is_main || !subs.is_empty()
+            } else {
+                file_matches || !subs.is_empty()
+            };
+            if !keep {
                 continue;
             }
             rows.push(NavRow::File {
                 path: f.path.clone(),
-                label: f.inc_key.clone().unwrap_or_else(|| short_path(&f.path)),
+                label,
                 is_main: f.is_main,
             });
-            if f.is_main {
+            if f.is_main && (file_matches || matches("(main program)")) {
                 rows.push(NavRow::Sub {
                     r: SubRef::Main,
                     label: "(main program)".into(),
@@ -844,14 +939,73 @@ impl Workspace {
         rows
     }
 
-    fn render_navigator(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_navigator(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::get(cx);
-        let (panel_bg, fg, muted, accent, selection_bg, border) =
-            (t.panel_bg, t.fg, t.muted_fg, t.accent, t.selection_bg, t.border);
+        let (panel_bg, fg, muted, accent, selection_bg, border, mono) =
+            (t.panel_bg, t.fg, t.muted_fg, t.accent, t.selection_bg, t.border, t.mono_font.clone());
         let rows = Arc::new(self.nav_rows());
         let current_sub = self.session.current_sub.clone();
         let current_file = self.session.current_file.clone();
         let count = rows.len();
+        let show_libs = self.session.show_libs;
+        let lib_files = self.session.files.iter().filter(|f| f.kind.is_library()).count();
+        let filter = self.session.nav_filter.clone();
+        let filter_focused = self.nav_filter_focus.is_focused(window);
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(panel_title("Files & subs", muted))
+            .child(
+                div()
+                    .id("nav-libs")
+                    .px_2()
+                    .mr_1()
+                    .text_size(px(11.))
+                    .text_color(if show_libs { accent } else { muted })
+                    .cursor_pointer()
+                    .hover(|d| d.text_color(fg))
+                    .child(if show_libs {
+                        format!("✓ libs ({lib_files})")
+                    } else {
+                        format!("libs ({lib_files})")
+                    })
+                    .on_click(cx.listener(|ws, _, _, cx| {
+                        ws.session.show_libs = !ws.session.show_libs;
+                        cx.notify();
+                    })),
+            );
+        let filter_line = div()
+            .id("nav-filter")
+            .key_context("NavFilter")
+            .track_focus(&self.nav_filter_focus)
+            .on_key_down(cx.listener(Self::on_nav_filter_key))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, _, window, cx| {
+                    window.focus(&ws.nav_filter_focus);
+                    cx.notify();
+                }),
+            )
+            .flex()
+            .items_center()
+            .h(px(22.))
+            .mx_1()
+            .mb_1()
+            .px_2()
+            .rounded_sm()
+            .border_1()
+            .border_color(if filter_focused { accent } else { border })
+            .font_family(mono)
+            .text_size(px(11.))
+            .cursor_text()
+            .child(div().text_color(muted).child("/ "))
+            .child(div().text_color(fg).whitespace_nowrap().child(filter.clone()))
+            .when(filter_focused, |d| d.child(div().w(px(6.)).h(px(12.)).bg(fg)))
+            .when(!filter_focused && filter.is_empty(), |d| {
+                d.child(div().text_color(muted).child("filter files and subs (ctrl-f)"))
+            });
+        let nav_base = self.nav_scroll.0.borrow().base_handle.clone();
         div()
             .flex()
             .flex_col()
@@ -860,8 +1014,9 @@ impl Workspace {
             .bg(panel_bg)
             .border_r_1()
             .border_color(border)
-            .child(panel_title("Files & subs", muted))
-            .child(
+            .child(header)
+            .child(filter_line)
+            .child(self.with_scrollbar(
                 uniform_list(
                     "nav",
                     count,
@@ -909,15 +1064,18 @@ impl Workspace {
                     }),
                 )
                 .track_scroll(self.nav_scroll.clone())
-                .flex_1()
+                .size_full()
                 .text_size(px(12.)),
-            )
+                nav_base,
+                window,
+                cx,
+            ))
     }
 
-    fn render_source(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_source(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::get(cx);
-        let (mono, fg, gutter_fg, cop_bg, sel_bg, op_bg, border, muted) =
-            (t.mono_font.clone(), t.fg, t.gutter_fg, t.cop_line_bg, t.selection_bg, t.current_op_bg, t.border, t.muted_fg);
+        let (mono, fg, gutter_fg, cop_bg, sel_bg, op_bg, muted) =
+            (t.mono_font.clone(), t.fg, t.gutter_fg, t.cop_line_bg, t.selection_bg, t.current_op_bg, t.muted_fg);
         let (stop_bg, bp_fg) = (t.stop_line_bg, t.breakpoint_fg);
         let src = self.session.current_source().cloned();
         let count = src.as_ref().map(|s| s.lines.len()).unwrap_or(0);
@@ -938,13 +1096,14 @@ impl Workspace {
             Some(f) => f.clone(),
             None => "(no file)".into(),
         };
+        let source_base = self.source_scroll.0.borrow().base_handle.clone();
         div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
             .child(panel_title(&title, muted))
-            .child(
+            .child(self.with_scrollbar(
                 uniform_list(
                     "source",
                     count,
@@ -1033,15 +1192,16 @@ impl Workspace {
                     }),
                 )
                 .track_scroll(self.source_scroll.clone())
-                .flex_1()
+                .size_full()
                 .font_family(mono)
-                .text_size(px(13.))
-                .border_b_1()
-                .border_color(border),
-            )
+                .text_size(px(13.)),
+                source_base,
+                window,
+                cx,
+            ))
     }
 
-    fn render_optree(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_optree(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::get(cx);
         let (mono, fg, muted, accent, sel_bg, border, panel_bg) =
             (t.mono_font.clone(), t.fg, t.muted_fg, t.accent, t.selection_bg, t.border, t.panel_bg);
@@ -1049,6 +1209,7 @@ impl Workspace {
         let selected = self.session.selected_op;
         let mode = self.optree_mode;
         let count = rows.len();
+        let optree_base = self.optree_scroll.0.borrow().base_handle.clone();
         let title = format!(
             "OpTree — {} (ctrl-t)",
             match mode {
@@ -1087,7 +1248,7 @@ impl Workspace {
                             })),
                     ),
             )
-            .child(
+            .child(self.with_scrollbar(
                 uniform_list(
                     "optree",
                     count,
@@ -1138,13 +1299,16 @@ impl Workspace {
                     }),
                 )
                 .track_scroll(self.optree_scroll.clone())
-                .flex_1()
+                .size_full()
                 .font_family(mono)
                 .text_size(px(12.)),
-            )
+                optree_base,
+                window,
+                cx,
+            ))
     }
 
-    fn render_truth_table(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_truth_table(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::get(cx);
         let (mono, fg, muted, accent, border, panel_bg) =
             (t.mono_font.clone(), t.fg, t.muted_fg, t.accent, t.border, t.panel_bg);
@@ -1175,10 +1339,10 @@ impl Workspace {
             .border_t_1()
             .border_color(border)
             .child(panel_title(&title, muted))
-            .child(
+            .child(self.with_scrollbar(
                 div()
                     .id("truth")
-                    .flex_1()
+                    .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.truth_scroll)
                     .px_2()
@@ -1198,10 +1362,13 @@ impl Workspace {
                             None => base,
                         }
                     })),
-            )
+                self.truth_scroll.clone(),
+                window,
+                cx,
+            ))
     }
 
-    fn render_console(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_console(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::get(cx);
         let (mono, fg, muted, border, bg) = (t.mono_font.clone(), t.fg, t.muted_fg, t.border, t.bg);
         let err_color = gpui::hsla(0.02, 0.7, 0.65, 1.);
@@ -1214,10 +1381,10 @@ impl Workspace {
             .border_t_1()
             .border_color(border)
             .child(panel_title("Program output", muted))
-            .child(
+            .child(self.with_scrollbar(
                 div()
                     .id("console")
-                    .flex_1()
+                    .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.console_scroll)
                     .px_2()
@@ -1229,7 +1396,10 @@ impl Workspace {
                             .text_color(if stream == Stream::Stderr { err_color } else { fg })
                             .child(text)
                     })),
-            )
+                self.console_scroll.clone(),
+                window,
+                cx,
+            ))
     }
 
     fn render_status(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1260,16 +1430,66 @@ impl Workspace {
 }
 
 #[derive(Debug, Clone)]
-enum NavRow {
+pub(crate) enum NavRow {
     File { path: String, label: String, is_main: bool },
     Sub { r: SubRef, label: String },
 }
 
+/// Base name of a path; an eval's `(eval N)[/long/path/F.pm:L]` keeps its
+/// shape with the inner path shortened.
 fn short_path(p: &str) -> String {
+    if let Some(rest) = p.strip_prefix("(eval ") {
+        if let Some((n, inner)) = rest.split_once('[') {
+            if let Some((file, line)) = inner.strip_suffix(']').and_then(|i| i.rsplit_once(':')) {
+                return format!("(eval {n}[{}:{line}]", short_path(file));
+            }
+        }
+        return p.to_string();
+    }
     std::path::Path::new(p)
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or_else(|| p.to_string())
+}
+
+enum LineEdit {
+    Changed,
+    Submit,
+    Escape,
+    /// Not an editing key: leave it to the key bindings.
+    Ignored,
+}
+
+/// Minimal single-line editing: typed characters, backspace, ctrl-u.
+fn line_edit(text: &mut String, e: &KeyDownEvent) -> LineEdit {
+    let ks = &e.keystroke;
+    let plain = !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform;
+    match ks.key.as_str() {
+        "enter" => LineEdit::Submit,
+        "escape" => LineEdit::Escape,
+        "backspace" => {
+            text.pop();
+            LineEdit::Changed
+        }
+        "u" if ks.modifiers.control => {
+            text.clear();
+            LineEdit::Changed
+        }
+        _ => {
+            let typed = ks.key_char.clone().or_else(|| match ks.key.as_str() {
+                "space" if plain => Some(" ".into()),
+                k if plain && k.chars().count() == 1 => Some(k.to_string()),
+                _ => None,
+            });
+            match typed {
+                Some(t) => {
+                    text.push_str(&t);
+                    LineEdit::Changed
+                }
+                None => LineEdit::Ignored,
+            }
+        }
+    }
 }
 
 fn panel_title(title: &str, color: gpui::Hsla) -> impl IntoElement {
@@ -1375,6 +1595,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::step_over))
             .on_action(cx.listener(Self::toggle_breakpoint_action))
             .on_action(cx.listener(Self::focus_eval))
+            .on_action(cx.listener(Self::focus_nav_filter))
+            .on_mouse_move(cx.listener(Self::on_root_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
             .flex()
             .flex_col()
             .size_full()
@@ -1387,7 +1610,7 @@ impl Render for Workspace {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .child(self.render_navigator(cx))
+                    .child(self.render_navigator(window, cx))
                     .child(
                         div()
                             .flex()
@@ -1395,13 +1618,13 @@ impl Render for Workspace {
                             .flex_1()
                             .min_w_0()
                             .child(self.render_toolbar(cx))
-                            .child(self.render_source(cx))
-                            .child(self.render_truth_table(cx)),
+                            .child(self.render_source(window, cx))
+                            .child(self.render_truth_table(window, cx)),
                     )
-                    .child(self.render_optree(cx)),
+                    .child(self.render_optree(window, cx)),
             )
             .child(self.render_eval_line(window, cx))
-            .child(self.render_console(cx))
+            .child(self.render_console(window, cx))
             .child(self.render_status(cx))
     }
 }
@@ -1453,6 +1676,14 @@ mod tests {
         assert_eq!(lines[7].0, "paths with side effects:");
         assert_eq!(lines[8], ("  #1 L7 fallthrough".to_string(), Some(7)));
         assert_eq!(lines[9], ("      L6 note()".to_string(), Some(6)));
+    }
+
+    #[test]
+    fn short_path_keeps_eval_shape() {
+        assert_eq!(short_path("/a/b/Util.pm"), "Util.pm");
+        assert_eq!(short_path("(eval 5)[/usr/lib/perl5/Carp.pm:116]"), "(eval 5)[Carp.pm:116]");
+        assert_eq!(short_path("(eval 7)"), "(eval 7)");
+        assert_eq!(short_path("-e"), "-e");
     }
 
     #[test]

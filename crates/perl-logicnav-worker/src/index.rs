@@ -42,10 +42,14 @@ impl Index {
         let key = |s: &SubInfo| (s.qualified_name(), s.cv_addr);
         let old_keys: std::collections::HashSet<_> = old.iter().map(key).collect();
         let new_keys: std::collections::HashSet<_> = self.subs.iter().map(key).collect();
+        // an import / alias of a sub listed under its own name is not news
+        let canonical: std::collections::HashSet<usize> =
+            self.subs.iter().filter(|s| s.home.is_none()).map(|s| s.cv_addr).collect();
         let added: Vec<proto::SubInfo> = self
             .subs
             .iter()
             .filter(|s| !old_keys.contains(&key(s)) && !is_debugger_hook(s))
+            .filter(|s| s.home.is_none() || !canonical.contains(&s.cv_addr))
             .map(Index::sub_info)
             .collect();
         let removed: Vec<SubRef> = old
@@ -60,6 +64,27 @@ impl Index {
         } else {
             Some((added, removed))
         }
+    }
+
+    /// The subs of `file` (all when `None`), one entry per CV: a sub
+    /// imported into other packages is listed once, under its own name.
+    pub fn unique_subs(&self, file: Option<&str>) -> Vec<&SubInfo> {
+        let mut out: Vec<&SubInfo> = Vec::new();
+        let mut seen: HashMap<usize, usize> = HashMap::new();
+        for s in &self.subs {
+            if is_debugger_hook(s) || file.is_some_and(|f| s.file.as_deref() != Some(f)) {
+                continue;
+            }
+            match seen.get(&s.cv_addr) {
+                None => {
+                    seen.insert(s.cv_addr, out.len());
+                    out.push(s);
+                }
+                Some(&i) if out[i].home.is_some() && s.home.is_none() => out[i] = s,
+                Some(_) => {}
+            }
+        }
+        out
     }
 
     /// Remember an anonymous sub met on the call stack.
@@ -122,7 +147,14 @@ impl Index {
     pub fn resolve(&self, perl: &Perl, r: &SubRef) -> Result<Option<Cv>, String> {
         match r {
             SubRef::Main => Ok(None),
-            SubRef::Named { name } => subs::find_cv(perl, name)
+            // the listing first: `get_cv` cannot see subs whose stash slot
+            // is a bare code ref (constants, some imports)
+            SubRef::Named { name } => self
+                .subs
+                .iter()
+                .find(|s| s.qualified_name() == *name)
+                .map(|s| s.cv)
+                .or_else(|| subs::find_cv(perl, name))
                 .map(Some)
                 .ok_or_else(|| format!("no sub named {name}")),
             SubRef::Cv { addr } => self

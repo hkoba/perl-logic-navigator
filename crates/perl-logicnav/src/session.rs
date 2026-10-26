@@ -73,6 +73,10 @@ pub struct Session {
     pub stack: Vec<StackFrame>,
     /// Text in the `perl>` input line.
     pub eval_input: String,
+    /// Navigator: show files from perl's library directories.
+    pub show_libs: bool,
+    /// Navigator: substring filter on file labels and sub names.
+    pub nav_filter: String,
 }
 
 impl Session {
@@ -98,6 +102,8 @@ impl Session {
             stopped: None,
             stack: Vec::new(),
             eval_input: String::new(),
+            show_libs: false,
+            nav_filter: String::new(),
         }
     }
 

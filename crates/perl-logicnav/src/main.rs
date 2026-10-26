@@ -6,6 +6,7 @@
 //! perl-logicnav -- -Ilib -MDevel::Cover some-program.pl args...
 //! ```
 
+mod scrollbar;
 mod session;
 mod theme;
 #[cfg(test)]
@@ -20,8 +21,8 @@ use gpui::{
 };
 use theme::Theme;
 use workspace::{
-    ClearSelection, FocusEval, Quit, RunOrContinue, StepLine, StepOver, ToggleBreakpoint,
-    ToggleOpTreeMode, Workspace,
+    ClearSelection, FocusEval, FocusNavFilter, Quit, RunOrContinue, StepLine, StepOver,
+    ToggleBreakpoint, ToggleOpTreeMode, Workspace,
 };
 
 fn main() {
@@ -35,7 +36,9 @@ fn main() {
         eprintln!("usage: perl-logicnav [--] [perl options] script.pl [args...]");
         std::process::exit(2);
     }
-    let title = format!("perl-logicnav — {}", perl_args.join(" "));
+    // ASCII only: gpui's X11 backend also stores the title as a latin-1
+    // WM_NAME, which some window managers show.
+    let title = format!("perl-logicnav: {}", perl_args.join(" "));
 
     Application::new().run(move |cx: &mut App| {
         Theme::install(cx);
@@ -47,6 +50,7 @@ fn main() {
             KeyBinding::new("f11", StepLine, Some("Workspace")),
             KeyBinding::new("f9", ToggleBreakpoint, Some("Workspace")),
             KeyBinding::new("ctrl-e", FocusEval, Some("Workspace")),
+            KeyBinding::new("ctrl-f", FocusNavFilter, Some("Workspace")),
             KeyBinding::new("ctrl-q", Quit, None),
         ]);
         cx.on_action(|_: &Quit, cx: &mut App| cx.quit());

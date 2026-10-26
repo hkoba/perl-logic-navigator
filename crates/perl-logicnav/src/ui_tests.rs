@@ -12,8 +12,8 @@ use logicnav_protocol::SubRef;
 use crate::theme::Theme;
 use crate::session::RunState;
 use crate::workspace::{
-    ClearSelection, FocusEval, OpTreeMode, RunOrContinue, StepLine, StepOver, ToggleBreakpoint,
-    ToggleOpTreeMode, Workspace,
+    ClearSelection, FocusEval, NavRow, OpTreeMode, RunOrContinue, StepLine, StepOver,
+    ToggleBreakpoint, ToggleOpTreeMode, Workspace,
 };
 
 fn workspace_root() -> PathBuf {
@@ -95,6 +95,41 @@ fn select_if_block_shows_truth_table(cx: &mut TestAppContext) {
         assert!(s.current_source().unwrap().cop_lines.contains(&7));
         assert!(!s.subs.iter().any(|x| x.package == "DB" && x.name == "DB"), "DB::DB stub hidden");
     });
+
+    // navigator: library files hidden by default, shown on toggle, filtered by text
+    let file_labels = |cx: &mut VisualTestContext| -> Vec<String> {
+        cx.update(|_, cx| {
+            ws.read(cx)
+                .nav_rows()
+                .iter()
+                .filter_map(|r| match r {
+                    NavRow::File { label, .. } => Some(label.clone()),
+                    NavRow::Sub { .. } => None,
+                })
+                .collect()
+        })
+    };
+    let sub_labels = |cx: &mut VisualTestContext| -> Vec<String> {
+        cx.update(|_, cx| {
+            ws.read(cx)
+                .nav_rows()
+                .iter()
+                .filter_map(|r| match r {
+                    NavRow::Sub { label, .. } => Some(label.clone()),
+                    NavRow::File { .. } => None,
+                })
+                .collect()
+        })
+    };
+    assert_eq!(file_labels(cx), ["guard.pl"], "only the program by default");
+    cx.update(|_, cx| ws.update(cx, |w, _| w.session.show_libs = true));
+    assert!(file_labels(cx).iter().any(|l| l == "strict.pm"), "{:?}", file_labels(cx));
+    cx.update(|_, cx| ws.update(cx, |w, _| w.session.show_libs = false));
+    cx.update(|_, cx| ws.update(cx, |w, _| w.session.nav_filter = "CLASS".into()));
+    assert_eq!(sub_labels(cx), ["classify  L6"], "case-insensitive sub filter");
+    cx.update(|_, cx| ws.update(cx, |w, _| w.session.nav_filter = "guard".into()));
+    assert!(sub_labels(cx).len() >= 5, "a file match keeps all its subs: {:?}", sub_labels(cx));
+    cx.update(|_, cx| ws.update(cx, |w, _| w.session.nav_filter.clear()));
 
     // click line 9 (`if ($y) {`), shift-click line 12 (`}`)
     let x = px(NAV_W + 160.);

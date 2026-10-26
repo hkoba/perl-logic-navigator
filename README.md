@@ -32,6 +32,8 @@ panel); the GUI talks to the worker over a control socket.
 | key / mouse | action |
 |---|---|
 | click a file or sub in the left panel | show it in the source view |
+| `ctrl-f`, type | filter the left panel by file name / sub name (`escape` clears, then leaves) |
+| `libs (N)` at the top of the left panel | also list files from perl's library directories (`%Config`: privlib, archlib, site, vendor); hidden by default |
 | click / shift-click / drag source lines | select a range: its truth table appears below |
 | click an op in the OpTree | highlight its source line (and vice versa) |
 | `ctrl-t` | OpTree: tree order ⇄ execution order |
@@ -48,6 +50,9 @@ panel); the GUI talks to the worker over a control socket.
 | `F11` | step into the next statement (from `loaded`: start and stop at the first one) |
 | `F10` | step over: next statement at the same or a shallower sub depth |
 | `ctrl-e`, type, `enter` | `eval` a perl expression in the worker; the result goes to the console. At a stop the expression sees the stopped statement's lexicals, so `$y` or `classify(1, 0)` work there |
+
+Every panel has a scrollbar at its right edge (gpui draws none of its
+own): drag the thumb or click the track to jump.
 
 A stop highlights the line, selects its op in the OpTree and switches the
 source / OpTree to the sub it is in (anonymous and string-eval'd subs

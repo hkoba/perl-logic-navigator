@@ -216,9 +216,34 @@ pub struct FileInfo {
     /// `%INC` key (`Foo/Bar.pm`) when the file was loaded as a module.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inc_key: Option<String>,
+    /// Library or program file (for `(eval N)[file:line]` names: by the
+    /// file the eval is in).
+    #[serde(default)]
+    pub kind: FileKind,
 }
 
 // --------------------------------------------------------------- source
+
+/// Where a file comes from, by perl's library directories (`%Config`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileKind {
+    /// Not under any library directory: the program and its own modules.
+    #[default]
+    Program,
+    /// `sitelib` / `sitearch`: modules installed by the user.
+    Site,
+    /// `vendorlib` / `vendorarch`: modules packaged with the system.
+    Vendor,
+    /// `privlib` / `archlib`: perl's own library.
+    Core,
+}
+
+impl FileKind {
+    pub fn is_library(self) -> bool {
+        self != FileKind::Program
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SourceParams {

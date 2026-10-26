@@ -83,11 +83,13 @@ fn guard_pl_end_to_end() {
     assert_eq!(load.main_file.as_deref(), Some(script.as_str()));
     let main = load.files.iter().find(|f| f.is_main).expect("main file listed");
     assert!(main.has_source, "source kept by PERLDBf_SAVESRC");
-    assert!(
-        load.files.iter().any(|f| f.inc_key.as_deref() == Some("strict.pm")),
-        "strict.pm from %INC: {:?}",
-        load.files
-    );
+    let strict = load
+        .files
+        .iter()
+        .find(|f| f.inc_key.as_deref() == Some("strict.pm"))
+        .unwrap_or_else(|| panic!("strict.pm from %INC: {:?}", load.files));
+    assert_eq!(strict.kind, FileKind::Core);
+    assert_eq!(main.kind, FileKind::Program);
 
     let src: SourceResult = result(
         w.call(Call::Source(SourceParams {

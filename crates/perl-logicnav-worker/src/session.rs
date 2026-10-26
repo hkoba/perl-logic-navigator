@@ -18,7 +18,7 @@ use inspect_capture::dbsrc;
 use inspect_core::passes::{self, logic};
 use libperl_rs::{Cv, Op, Perl, perl_call};
 use logicnav_protocol::{
-    BreakpointParams, BreakpointResult, Call, ClearBreakpointParams, EventKind, FileInfo,
+    BreakpointParams, BreakpointResult, Call, ClearBreakpointParams, EventKind, FileInfo, FileKind,
     HelloResult, IrResult, LoadParams, LoadResult, LogLevel, LogicRangeParams, LogicRangeResult,
     PROTOCOL_VERSION, PerlInfo, Request, Response, SourceOrigin, SourceParams, SourceResult,
     StopReason, StoppedParams, SubRef, SubsParams,
@@ -71,6 +71,8 @@ pub struct Session {
     perl: Option<Perl>,
     main_file: Option<String>,
     index: Index,
+    /// perl's library directories (`%Config`), longest first.
+    lib_dirs: Vec<(String, FileKind)>,
     phase: Phase,
     after: After,
     breakpoints: Vec<Breakpoint>,
@@ -88,6 +90,7 @@ impl Session {
             perl: None,
             main_file: None,
             index: Index::default(),
+            lib_dirs: Vec::new(),
             phase: Phase::Unloaded,
             after: After::Nothing,
             breakpoints: Vec::new(),
@@ -431,6 +434,7 @@ impl Session {
         let files = if rc == 0 {
             let perl = self.perl.as_ref().expect("just set");
             perldb::install(perl);
+            self.lib_dirs = lib_dirs(perl);
             self.index.refresh(perl);
             self.files()?
         } else {
@@ -475,6 +479,7 @@ impl Session {
                 is_main: self.main_file.as_deref() == Some(path.as_str()),
                 has_source: dbsrc::has_source(perl, &path),
                 inc_key: inc.get(&path).cloned(),
+                kind: self.file_kind(&path),
                 path,
             });
         };
@@ -534,13 +539,21 @@ impl Session {
         self.index.refresh(perl);
         Ok(self
             .index
-            .subs
-            .iter()
-            .filter(|s| p.file.as_deref().is_none_or(|f| s.file.as_deref() == Some(f)))
-            // the worker's own DB::DB
-            .filter(|s| !(s.package == "DB" && s.name == "DB"))
+            .unique_subs(p.file.as_deref())
+            .into_iter()
             .map(Index::sub_info)
             .collect())
+    }
+
+    /// Library or program, by the longest library directory prefix. An
+    /// eval's `(eval N)[file:line]` is classified by `file`.
+    fn file_kind(&self, path: &str) -> FileKind {
+        let path = eval_host_file(path).unwrap_or(path);
+        self.lib_dirs
+            .iter()
+            .find(|(dir, _)| path.strip_prefix(dir.as_str()).is_some_and(|rest| rest.starts_with('/')))
+            .map(|(_, k)| *k)
+            .unwrap_or_default()
     }
 
     fn capture(&self, r: &SubRef) -> Result<inspect_capture::Captured, String> {
@@ -582,6 +595,41 @@ impl Session {
             range,
         })
     }
+}
+
+/// `(eval N)[file:line]` → `file`.
+fn eval_host_file(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix("(eval ")?;
+    let inner = rest.split_once('[')?.1.strip_suffix(']')?;
+    Some(inner.rsplit_once(':')?.0)
+}
+
+/// perl's library directories from `%Config`, longest first so that a
+/// nested directory (`archlib` under `privlib`) wins the prefix match.
+fn lib_dirs(perl: &Perl) -> Vec<(String, FileKind)> {
+    const KEYS: [(&str, FileKind); 6] = [
+        ("privlibexp", FileKind::Core),
+        ("archlibexp", FileKind::Core),
+        ("sitelibexp", FileKind::Site),
+        ("sitearchexp", FileKind::Site),
+        ("vendorlibexp", FileKind::Vendor),
+        ("vendorarchexp", FileKind::Vendor),
+    ];
+    let code = format!(
+        "require Config; join qq(\n), map {{ $Config::Config{{$_}} // '' }} qw({})",
+        KEYS.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(" ")
+    );
+    let r = calls::eval_string(perl, &code);
+    let Some(text) = r.values.first() else { return Vec::new() };
+    let mut out: Vec<(String, FileKind)> = text
+        .lines()
+        .zip(KEYS.iter())
+        .filter(|(dir, _)| !dir.is_empty())
+        .map(|(dir, (_, kind))| (dir.trim_end_matches('/').to_string(), *kind))
+        .collect();
+    out.sort_by_key(|(d, _)| std::cmp::Reverse(d.len()));
+    out.dedup();
+    out
 }
 
 /// Every COP line under `root` (tree order).
