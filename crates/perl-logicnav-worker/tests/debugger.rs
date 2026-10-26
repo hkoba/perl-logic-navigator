@@ -280,3 +280,23 @@ fn breakpoints_steps_and_evals() {
     let out = w.stdout_until(|o| o.ends_with("0\n"));
     assert_eq!(out, "log: go\nnote\nboth\n0\n", "classify(1,1), then the anonymous sub; call_sub of classify(0) printed nothing");
 }
+
+/// `$0 = ...` rewrites the process title through `PL_origargv[0]`, which
+/// libperl-rs leaves dangling after `perl_parse`; the worker disarms that
+/// by pinning `PL_origalen` at 1, and the SV still takes the value.
+#[test]
+fn assigning_dollar_zero_does_not_crash() {
+    let mut w = Worker::start(&["-e", r#"my $str = "foo" x 50; $0 = $str; print "0=$0\n";"#]);
+    let load: LoadResult = w.ok(Call::Load(LoadParams::default()));
+    assert_eq!(load.rc, 0);
+    assert_eq!(w.call(Call::Run).unwrap(), Value::Null);
+    let code = match w.event() {
+        EventKind::Exited { code } => code,
+        other => panic!("expected exited, got {other:?}"),
+    };
+    assert_eq!(code, 0);
+    let out = w.stdout_until(|o| o.ends_with("\n"));
+    assert_eq!(out, format!("0={}\n", "foo".repeat(50)));
+    assert_eq!(w.call(Call::Shutdown).unwrap(), Value::Null);
+    assert!(w.child.wait().expect("wait").success());
+}

@@ -421,6 +421,12 @@ impl Session {
         let started = Instant::now();
         let mut perl = Perl::new();
         dbsrc::perldb_prepare(&perl, dbsrc::PERLDB_BITS);
+        // libperl-rs 0.4.5 hands perl_parse a temporary argv pointer array,
+        // so PL_origargv dangles afterwards and `$0 = ...` (S_set_dollarzero,
+        // which rewrites the process title through PL_origargv[0]) segfaults.
+        // perl_parse pins a non-zero PL_origalen at 1, and set_dollarzero
+        // writes nothing unless it is > 1; the SV still takes the value.
+        unsafe { *libperl_rs::PL_origalen_ptr!(perl.as_ptr()) = 1 };
         let rc = perl.parse(&args, &envp);
         let main_file = if rc == 0 {
             perl.get_sv("0", 0)
