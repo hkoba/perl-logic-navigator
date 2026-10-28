@@ -548,14 +548,8 @@ mod tests {
             ],
             table: None,
             cond_sites: vec![
-                vec![inspect_core::passes::logic::CondSite {
-                    node: 3,
-                    line: Some(3),
-                }],
-                vec![inspect_core::passes::logic::CondSite {
-                    node: 9,
-                    line: Some(5),
-                }],
+                vec![inspect_core::passes::logic::CondSite { node: 3, line: Some(3), neg: false, text: String::new() }],
+                vec![inspect_core::passes::logic::CondSite { node: 9, line: Some(5), neg: false, text: String::new() }],
             ],
         }
     }

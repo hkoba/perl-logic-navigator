@@ -230,6 +230,14 @@ impl Workspace {
                 if h.outcome.none {
                     out.push(("- (no outcome)".into(), None));
                 }
+                // the other spellings of the conditions this row depends on
+                for &c in &h.conds {
+                    for site in spec.cond_sites.get(c).into_iter().flatten().skip(1) {
+                        let at = site.line.map(|l| format!(" at L{l}")).unwrap_or_default();
+                        let neg = if site.neg { " (negated)" } else { "" };
+                        out.push((format!("also: {}{neg}{at}", site.text), site.line));
+                    }
+                }
                 out
             }
             None => Vec::new(),
