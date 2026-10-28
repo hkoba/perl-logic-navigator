@@ -4,9 +4,12 @@
 //! only the visible rows are ever computed. Clicking a row colours the
 //! source lines it depends on.
 
+use std::sync::Arc;
+
 use gpui::{
-    Context, Div, ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, ScrollStrategy,
-    Window, div, point, prelude::*, px, uniform_list,
+    Context, Div, Hsla, Image, ImageFormat, ListHorizontalSizingBehavior, MouseButton,
+    MouseDownEvent, ObjectFit, ScrollStrategy, Window, div, img, point, prelude::*, px,
+    uniform_list,
 };
 use logicnav_protocol::LogicRangeResult;
 
@@ -17,10 +20,57 @@ use crate::workspace::{Workspace, panel_title};
 
 /// Longest column header; longer condition texts are cut with `…`.
 const MAX_COL_CHARS: usize = 24;
-/// Beyond this many characters of headers the columns are numbered and
-/// the conditions listed in a legend instead.
+/// Beyond this many characters of headers the condition texts are drawn
+/// diagonally above narrow columns instead.
 const MAX_HEADER_CHARS: usize = 72;
 const ROW_H: f32 = 17.;
+/// Height of the diagonal header.
+const HEADER_H: f32 = 120.;
+const FONT_PX: f32 = 12.;
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// The colour as an SVG `fill`. gpui 0.2.2 copies a rasterised SVG's
+/// pixels into the frame as RGBA where the frame expects BGRA, so red
+/// and blue are written swapped to come out right.
+fn svg_fill(c: Hsla) -> String {
+    let rgba = gpui::Rgba::from(c);
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        (rgba.b * 255.).round() as u8,
+        (rgba.g * 255.).round() as u8,
+        (rgba.r * 255.).round() as u8
+    )
+}
+
+/// One SVG with every column label rotated 45° up from its column's left
+/// edge (`labels` = (x in px, text)). gpui rasterises SVG images at 1x,
+/// so the SVG is drawn at twice the size and shown at half.
+fn header_svg(labels: &[(f32, String)], w: f32, h: f32, color: &str, font: &str) -> String {
+    const S: f32 = 2.;
+    let mut out = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{}" height="{}">"#,
+        (w * S).ceil(),
+        (h * S).ceil()
+    );
+    let y = (h - 6.) * S;
+    for (x, text) in labels {
+        let x = x * S;
+        out.push_str(&format!(
+            r#"<text x="{x:.1}" y="{y:.1}" font-family="{}" font-size="{}" fill="{color}" transform="rotate(-45 {x:.1} {y:.1})">{}</text>"#,
+            xml_escape(font),
+            FONT_PX * S,
+            xml_escape(text)
+        ));
+    }
+    out.push_str("</svg>");
+    out
+}
 
 fn col_text(cond: &str) -> String {
     let n = cond.chars().count();
@@ -182,7 +232,7 @@ impl Workspace {
             .bg(panel_bg)
             .border_t_1()
             .border_color(border)
-            .font_family(mono)
+            .font_family(mono.clone())
             .text_size(px(12.))
             .text_color(fg);
         let (Some(table), None) = (&mut self.truth, &info) else {
@@ -201,13 +251,20 @@ impl Workspace {
         let free: Vec<usize> = table.free_cols().to_vec();
         let texts: Vec<String> = free.iter().map(|&c| col_text(&spec.conds[c])).collect();
         let full_width: usize = texts.iter().map(|t| t.chars().count() + 3).sum();
-        let compact = full_width > MAX_HEADER_CHARS;
-        let labels: Vec<String> = if compact {
-            (1..=free.len()).map(|j| j.to_string()).collect()
+        let diagonal = full_width > MAX_HEADER_CHARS;
+        let widths: Vec<usize> = if diagonal {
+            vec![1; free.len()]
         } else {
-            texts.clone()
+            texts.iter().map(|t| t.chars().count().max(1)).collect()
         };
-        let widths: Vec<usize> = labels.iter().map(|t| t.chars().count().max(1)).collect();
+        // width of one character of the table's monospace text
+        let advance = {
+            let ts = window.text_system();
+            let font_id = ts.resolve_font(&gpui::font(mono.clone()));
+            ts.advance(font_id, px(FONT_PX), 'M')
+                .map(|sz| f32::from(sz.width))
+                .unwrap_or(FONT_PX * 0.6)
+        };
         let fixed: Vec<(usize, bool)> = table.fixed_cols().collect();
         let hidden: Vec<usize> = table.hidden_cols().collect();
         let shrunk = !fixed.is_empty() || !hidden.is_empty();
@@ -308,30 +365,6 @@ impl Workspace {
                 .on_click(cx.listener(move |ws, _, _, cx| ws.truth_cycle_col(c, cx)))
             }))
         });
-        let legend_band = compact.then(|| {
-            band("columns:")
-                .flex_wrap()
-                .children(free.iter().enumerate().map(|(j, &c)| {
-                    let site_line = spec
-                        .cond_sites
-                        .get(c)
-                        .and_then(|s| s.first())
-                        .and_then(|s| s.line);
-                    chip(("legend", j), format!("{} {}", j + 1, spec.conds[c]), fg).on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |ws, e: &MouseDownEvent, _, cx| {
-                            if e.modifiers.control {
-                                if let Some(l) = site_line {
-                                    ws.reveal_line(l);
-                                    cx.notify();
-                                }
-                            } else {
-                                ws.truth_cycle_col(c, cx);
-                            }
-                        }),
-                    )
-                }))
-        });
         let hidden_band = (!hidden.is_empty()).then(|| {
             band("hidden:").children(hidden.iter().map(|&c| {
                 chip(("hidden", c), spec.conds[c].clone(), muted)
@@ -340,41 +373,103 @@ impl Workspace {
         });
 
         // ---- header: one chip per free column, same text metrics as the rows
-        let header = div()
-            .flex()
-            .h(px(ROW_H))
-            .ml(x_offset)
-            .whitespace_nowrap()
-            .text_color(accent)
-            .children(free.iter().zip(&widths).enumerate().map(|(j, (&c, &w))| {
-                let text = labels[j].clone();
-                let site_line = spec
-                    .cond_sites
-                    .get(c)
-                    .and_then(|s| s.first())
-                    .and_then(|s| s.line);
-                div()
-                    .id(("truth-col", j))
-                    .debug_selector(move || format!("truth-col-{j}"))
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    .hover(|d| d.bg(chip_bg))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |ws, e: &MouseDownEvent, _, cx| {
-                            if e.modifiers.control || e.button == MouseButton::Right {
-                                if let Some(l) = site_line {
-                                    ws.reveal_line(l);
-                                    cx.notify();
-                                }
-                            } else {
-                                ws.truth_cycle_col(c, cx);
+        let col_click = |j: usize, c: usize| {
+            let site_line = spec
+                .cond_sites
+                .get(c)
+                .and_then(|s| s.first())
+                .and_then(|s| s.line);
+            div()
+                .id(("truth-col", j))
+                .debug_selector(move || format!("truth-col-{j}"))
+                .flex_shrink_0()
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |ws, e: &MouseDownEvent, _, cx| {
+                        if e.modifiers.control || e.button == MouseButton::Right {
+                            if let Some(l) = site_line {
+                                ws.reveal_line(l);
+                                cx.notify();
                             }
-                        }),
-                    )
-                    .child(format!("{} | ", pad(&text, w)))
-            }))
-            .child(div().child("outcome"));
+                        } else {
+                            ws.truth_cycle_col(c, cx);
+                        }
+                    }),
+                )
+        };
+        let header: Div = if diagonal {
+            // narrow columns; the condition texts go up at 45° from each
+            // column's left edge, drawn as one SVG image under the hit strips
+            let mut x = 0f32;
+            let mut labels = Vec::new();
+            let mut cells = Vec::new();
+            for (j, (&c, &w)) in free.iter().zip(&widths).enumerate() {
+                let cell_w = advance * (w + 3) as f32;
+                labels.push((x + advance * 0.5, texts[j].clone()));
+                cells.push(
+                    col_click(j, c)
+                        .w(px(cell_w))
+                        .h_full()
+                        .hover(|d| d.bg(gpui::hsla(0., 0., 1., 0.1))),
+                );
+                x += cell_w;
+            }
+            let total = x + HEADER_H;
+            let svg = header_svg(&labels, total, HEADER_H, &svg_fill(accent), &mono);
+            let image = match &self.header_image {
+                Some((key, image)) if *key == svg => image.clone(),
+                _ => {
+                    let image = Arc::new(Image::from_bytes(ImageFormat::Svg, svg.clone().into_bytes()));
+                    self.header_image = Some((svg, image.clone()));
+                    image
+                }
+            };
+            div()
+                .relative()
+                .h(px(HEADER_H))
+                .w(px(total))
+                .ml(x_offset)
+                .child(
+                    img(image)
+                        .absolute()
+                        .left_0()
+                        .bottom_0()
+                        .w(px(total))
+                        .h(px(HEADER_H))
+                        .object_fit(ObjectFit::Fill),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .bottom_0()
+                        .h_full()
+                        .flex()
+                        .children(cells)
+                        .child(
+                            div()
+                                .h_full()
+                                .flex()
+                                .items_end()
+                                .text_color(accent)
+                                .child("outcome"),
+                        ),
+                )
+        } else {
+            div()
+                .flex()
+                .h(px(ROW_H))
+                .ml(x_offset)
+                .whitespace_nowrap()
+                .text_color(accent)
+                .children(free.iter().zip(&widths).enumerate().map(|(j, (&c, &w))| {
+                    col_click(j, c)
+                        .hover(|d| d.bg(chip_bg))
+                        .child(format!("{} | ", pad(&texts[j], w)))
+                }))
+                .child(div().child("outcome"))
+        };
         let rule: String = {
             let mut s: String = widths
                 .iter()
@@ -515,7 +610,6 @@ impl Workspace {
             .child(title_row)
             .children(fixed_band)
             .children(hidden_band)
-            .children(legend_band)
             .child(div().px_2().overflow_hidden().child(header))
             .child(
                 div()
@@ -528,5 +622,31 @@ impl Workspace {
                     .child(body),
             )
             .children(selected_band)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_svg_escapes_and_scales() {
+        let svg = header_svg(
+            &[(0., "$a < 1".into()), (28.8, "$h{\"k\"} && $b".into())],
+            300.,
+            HEADER_H,
+            "#f7a27a",
+            "Adwaita Mono",
+        );
+        assert!(svg.starts_with(r#"<svg xmlns="http://www.w3.org/2000/svg" width="600" height="240">"#));
+        assert!(svg.contains("$a &lt; 1</text>"));
+        assert!(svg.contains("$h{&quot;k&quot;} &amp;&amp; $b</text>"));
+        assert!(svg.contains(r#"transform="rotate(-45 57.6 228.0)""#), "{svg}");
+        assert_eq!(svg.matches("<text").count(), 2);
+    }
+
+    #[test]
+    fn svg_fill_swaps_red_and_blue() {
+        assert_eq!(svg_fill(gpui::rgb(0x7aa2f7).into()), "#f7a27a");
     }
 }

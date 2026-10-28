@@ -92,6 +92,9 @@ pub struct Workspace {
     /// The selected table row as an assignment (survives column changes).
     pub(crate) truth_selected: Option<Vec<Option<bool>>>,
     pub(crate) truth_dock: Dock,
+    /// Diagonal column labels of the truth table, rendered as one SVG
+    /// image, keyed by the SVG text.
+    pub(crate) header_image: Option<(String, std::sync::Arc<gpui::Image>)>,
     /// Height of the table when docked at the bottom.
     truth_h: Pixels,
     /// Width of the table when docked at the right.
@@ -133,6 +136,7 @@ impl Workspace {
             truth: None,
             truth_selected: None,
             truth_dock: Dock::Bottom,
+            header_image: None,
             truth_h: px(260.),
             truth_w: px(460.),
             show_optree: false,
