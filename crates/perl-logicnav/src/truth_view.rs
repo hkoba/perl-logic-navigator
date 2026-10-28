@@ -4,12 +4,14 @@
 //! only the visible rows are ever computed. Clicking a row colours the
 //! source lines it depends on.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
 use gpui::{
-    Context, Div, Hsla, ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, ObjectFit,
-    RenderImage, ScrollStrategy, SharedString, Window, div, img, point, prelude::*, px,
-    uniform_list,
+    Bounds, Context, Div, Hsla, ListHorizontalSizingBehavior, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ObjectFit, Pixels, RenderImage, ScrollStrategy, SharedString, Window,
+    anchored, canvas, deferred, div, img, point, prelude::*, px, uniform_list,
 };
 use logicnav_protocol::LogicRangeResult;
 
@@ -31,6 +33,9 @@ const FONT_PX: f32 = 12.;
 const BASELINE_UP: f32 = 6.;
 /// Margin around the hovered label's band, in the overlay image.
 const HOVER_PAD: f32 = 12.;
+/// The band behind a label reaches this far above and below the baseline.
+const BAND_UP: f32 = FONT_PX + 1.;
+const BAND_DOWN: f32 = 5.;
 /// Distinct header images kept (gpui retains every image it was given,
 /// so the cache is cleared and the assets released beyond this).
 const MAX_HEADER_IMAGES: usize = 64;
@@ -145,14 +150,49 @@ fn hover_svg(text: &str, advance: f32, h: f32, color: &str, band: &str, font: &s
         band = band,
         attrs = attrs,
         rx = ox - 5.,
-        ry = oy - FONT_PX - 1.,
+        ry = oy - BAND_UP,
         rw = len + 10.,
-        rh = FONT_PX + 6.,
+        rh = BAND_UP + BAND_DOWN,
         text = xml_escape(text),
     )
 }
 
-/// The full condition text (and its line) under the mouse.
+/// Which column's label band a point of the diagonal header is in (`x`,
+/// `y` from the header's top-left corner; `n` equal columns `cell_w`
+/// wide). The bands run up-right at 45°, so sliding the point down-left
+/// to the baseline gives its place `u` along it, and the band of column
+/// `j` is centred at `j * cell_w + band_center` there.
+fn diag_col_at(x: f32, y: f32, n: usize, cell_w: f32, advance: f32) -> Option<usize> {
+    let u = x - (HEADER_H - BASELINE_UP - y);
+    let j = ((u - band_center(advance)) / cell_w).round();
+    (j >= 0. && j < n as f32).then(|| j as usize)
+}
+
+/// Along the baseline, the middle of a label's band relative to its
+/// column's left edge: the text starts half an advance in, and the band's
+/// extent across the text (`BAND_UP` above, `BAND_DOWN` below) projects
+/// onto the baseline direction at 45°, scaled by √2.
+fn band_center(advance: f32) -> f32 {
+    advance * 0.5 + (BAND_DOWN - BAND_UP) * 0.5 * std::f32::consts::SQRT_2
+}
+
+/// The full condition text (and its line): the tooltip of a column.
+fn tip_div(text: SharedString, line: Option<u32>, t: &Theme) -> Div {
+    div()
+        .bg(t.panel_bg)
+        .border_1()
+        .border_color(t.border)
+        .rounded_sm()
+        .px_2()
+        .py_1()
+        .font_family(t.mono_font.clone())
+        .text_size(px(FONT_PX))
+        .text_color(t.fg)
+        .child(text)
+        .when_some(line, |d, l| d.child(div().text_color(t.muted_fg).child(format!("L{l}"))))
+}
+
+/// gpui tooltip view of a plain header column.
 struct CondTip {
     text: SharedString,
     line: Option<u32>,
@@ -160,23 +200,7 @@ struct CondTip {
 
 impl Render for CondTip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = Theme::get(cx);
-        let (mono, fg, muted, border, bg) =
-            (t.mono_font.clone(), t.fg, t.muted_fg, t.border, t.panel_bg);
-        div()
-            .bg(bg)
-            .border_1()
-            .border_color(border)
-            .rounded_sm()
-            .px_2()
-            .py_1()
-            .font_family(mono)
-            .text_size(px(FONT_PX))
-            .text_color(fg)
-            .child(self.text.clone())
-            .when_some(self.line, |d, l| {
-                d.child(div().text_color(muted).child(format!("L{l}")))
-            })
+        tip_div(self.text.clone(), self.line, Theme::get(cx))
     }
 }
 
@@ -530,79 +554,141 @@ impl Workspace {
         };
         let header: Div = if diagonal {
             // narrow columns; the condition texts go up at 45° from each
-            // column's left edge, drawn as one SVG image under the hit
-            // strips. The hovered label is drawn again, bold on a band,
-            // in a small overlay image at its column.
-            let mut x = 0f32;
-            let mut labels = Vec::new();
-            let mut cells = Vec::new();
-            for (j, (&c, &w)) in free.iter().zip(&widths).enumerate() {
-                let cell_w = advance * (w + 3) as f32;
-                labels.push((x + advance * 0.5, texts[j].clone()));
-                cells.push(col_click(j, c).w(px(cell_w)).h_full().on_hover(cx.listener(
-                    move |ws, hovered: &bool, _, cx| {
-                        let now = if *hovered {
-                            Some(j)
-                        } else if ws.header_hover == Some(j) {
-                            None
-                        } else {
-                            ws.header_hover
-                        };
-                        if ws.header_hover != now {
-                            ws.header_hover = now;
-                            cx.notify();
-                        }
-                    },
-                )));
-                x += cell_w;
-            }
-            let total = x + HEADER_H;
+            // column's left edge, drawn as one SVG image. The labels lean
+            // over the columns to their right, so the header is one hit
+            // element and the mouse is mapped to a label by its diagonal
+            // band (`diag_col_at`); the hovered label is drawn again, bold
+            // on a band, and its full text follows the mouse.
+            let n = free.len();
+            let cell_w = advance * 4.;
+            let labels: Vec<(f32, String)> = texts
+                .iter()
+                .enumerate()
+                .map(|(j, t)| (j as f32 * cell_w + advance * 0.5, t.clone()))
+                .collect();
+            let cols: Rc<Vec<(usize, Option<u32>)>> = Rc::new(
+                free.iter()
+                    .map(|&c| {
+                        let line = spec.cond_sites.get(c).and_then(|s| s.first()).and_then(|s| s.line);
+                        (c, line)
+                    })
+                    .collect(),
+            );
+            let total = n as f32 * cell_w + HEADER_H;
             let svg = header_svg(&labels, total, HEADER_H, &svg_fill(fg), &mono);
             let image = self.svg_image(svg, window, cx);
             let hover = self.header_hover.and_then(|j| labels.get(j)).and_then(|(lx, text)| {
                 let svg = hover_svg(text, advance, HEADER_H, &svg_fill(fg), &svg_fill(chip_bg), &mono);
                 Some((lx - HOVER_PAD, self.svg_image(svg, window, cx)?))
             });
-            div()
-                .relative()
-                .h(px(HEADER_H))
-                .w(px(total))
-                .ml(x_offset)
-                .children(image.map(|image| {
-                    img(image)
-                        .absolute()
-                        .left_0()
-                        .bottom_0()
-                        .w(px(total))
-                        .h(px(HEADER_H))
-                        .object_fit(ObjectFit::Fill)
-                }))
-                .children(hover.map(|(left, image)| {
-                    img(image)
-                        .absolute()
-                        .left(px(left))
-                        .bottom_0()
-                        .w(px(HEADER_H + 2. * HOVER_PAD))
-                        .h(px(HEADER_H))
-                        .object_fit(ObjectFit::Fill)
-                }))
-                .child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .bottom_0()
-                        .h_full()
-                        .flex()
-                        .children(cells)
-                        .child(
-                            div()
-                                .h_full()
-                                .flex()
-                                .items_end()
-                                .text_color(accent)
-                                .child("outcome"),
-                        ),
+            let tip = self.header_hover.zip(self.header_mouse).and_then(|(j, at)| {
+                let &(c, line) = cols.get(j)?;
+                let tip = tip_div(spec.conds[c].clone().into(), line, Theme::get(cx));
+                Some(
+                    deferred(
+                        anchored()
+                            .position(at + point(px(14.), px(18.)))
+                            .snap_to_window_with_margin(px(4.))
+                            .child(tip),
+                    )
+                    .with_priority(1),
                 )
+            });
+            // the header's bounds, for mapping mouse positions to columns
+            let bounds: Rc<RefCell<Bounds<Pixels>>> = Rc::default();
+            let col_at = {
+                let bounds = bounds.clone();
+                move |at: gpui::Point<Pixels>| {
+                    let b = bounds.borrow();
+                    let (x, y) = (f32::from(at.x - b.origin.x), f32::from(at.y - b.origin.y));
+                    diag_col_at(x, y, n, cell_w, advance)
+                }
+            };
+            div().child(
+                div()
+                    .id("truth-header")
+                    .debug_selector(|| "truth-header".into())
+                    .relative()
+                    .h(px(HEADER_H))
+                    .w(px(total))
+                    .ml(x_offset)
+                    .cursor_pointer()
+                    .child(
+                        canvas(
+                            {
+                                let bounds = bounds.clone();
+                                move |b, _, _| *bounds.borrow_mut() = b
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .size_full(),
+                    )
+                    .children(image.map(|image| {
+                        img(image)
+                            .absolute()
+                            .left_0()
+                            .bottom_0()
+                            .w(px(total))
+                            .h(px(HEADER_H))
+                            .object_fit(ObjectFit::Fill)
+                    }))
+                    .children(hover.map(|(left, image)| {
+                        img(image)
+                            .absolute()
+                            .left(px(left))
+                            .bottom_0()
+                            .w(px(HEADER_H + 2. * HOVER_PAD))
+                            .h(px(HEADER_H))
+                            .object_fit(ObjectFit::Fill)
+                    }))
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(n as f32 * cell_w))
+                            .bottom_0()
+                            .text_color(accent)
+                            .child("outcome"),
+                    )
+                    .children(tip)
+                    .on_mouse_move({
+                        let col_at = col_at.clone();
+                        cx.listener(move |ws, e: &MouseMoveEvent, _, cx| {
+                            let j = col_at(e.position);
+                            let at = j.map(|_| e.position);
+                            if ws.header_hover != j || ws.header_mouse != at {
+                                ws.header_hover = j;
+                                ws.header_mouse = at;
+                                cx.notify();
+                            }
+                        })
+                    })
+                    .on_hover(cx.listener(|ws, hovered: &bool, _, cx| {
+                        if !*hovered && (ws.header_hover.is_some() || ws.header_mouse.is_some()) {
+                            ws.header_hover = None;
+                            ws.header_mouse = None;
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |ws, e: &MouseDownEvent, _, cx| {
+                            let Some(&(c, line)) = col_at(e.position).and_then(|j| cols.get(j)) else {
+                                return;
+                            };
+                            if e.modifiers.control || e.button == MouseButton::Right {
+                                if let Some(l) = line {
+                                    ws.reveal_line(l);
+                                    cx.notify();
+                                }
+                            } else {
+                                ws.truth_cycle_col(c, cx);
+                            }
+                        }),
+                    ),
+            )
         } else {
             div()
                 .flex()
@@ -802,6 +888,22 @@ mod tests {
         assert!(svg.contains(r#"<rect x="7.0" y="101.0" width="53.2" height="18.0""#), "{svg}");
         assert!(svg.contains(r#"font-weight="bold""#));
         assert!(svg.ends_with("$a &lt; 1</text></g></svg>"));
+    }
+
+    #[test]
+    fn diag_col_follows_the_bands() {
+        let (adv, w) = (7.2, 28.8);
+        let base = HEADER_H - BASELINE_UP;
+        // on the baseline at a column's left edge: that column
+        assert_eq!(diag_col_at(0., base, 12, w, adv), Some(0));
+        assert_eq!(diag_col_at(2. * w, base, 12, w, adv), Some(2));
+        // up the first label: still the first column, though the point
+        // is over the third column's cells
+        assert_eq!(diag_col_at(2. * w, base - 2. * w, 12, w, adv), Some(0));
+        // the last column, and beyond it
+        assert_eq!(diag_col_at(11. * w, base, 12, w, adv), Some(11));
+        assert_eq!(diag_col_at(12. * w + 10., base, 12, w, adv), None);
+        assert_eq!(diag_col_at(0., 0., 12, w, adv), None);
     }
 
     #[test]

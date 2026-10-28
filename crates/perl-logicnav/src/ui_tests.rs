@@ -367,11 +367,21 @@ fn many_conds_table_shrinks(cx: &mut TestAppContext) {
         cx.simulate_mouse_up(b.center(), MouseButton::Left, Modifiers::default());
         cx.run_until_parked();
     };
-    click(cx, "truth-col-0");
+    // the diagonal header is one element; a point at its left edge just
+    // above the baseline is in the first label's band
+    let click_col0 = |cx: &mut VisualTestContext| {
+        let b = cx.debug_bounds("truth-header").expect("truth-header is laid out");
+        let at = point(b.origin.x + px(4.), b.bottom() - px(4.));
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+    };
+    assert!(cx.debug_bounds("truth-col-0").is_none(), "no per-column cells");
+    click_col0(cx);
     cx.update(|_, cx| assert_eq!(ws.read(cx).truth.as_ref().unwrap().state(0), ColState::FixedTrue));
     assert_eq!(rows(cx), RowArea::Rows(2048));
     // the first column is now the former second one
-    click(cx, "truth-col-0");
+    click_col0(cx);
     cx.update(|_, cx| assert_eq!(ws.read(cx).truth.as_ref().unwrap().state(1), ColState::FixedTrue));
     assert_eq!(rows(cx), RowArea::Rows(1024));
     cx.update(|_, cx| {
