@@ -47,6 +47,14 @@ pub struct Breakpoint {
     pub line: u32,
 }
 
+/// Source lines a selected truth-table row refers to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PathHighlight {
+    pub cond_lines: HashSet<u32>,
+    pub stmt_lines: HashSet<u32>,
+    pub outcome_lines: HashSet<u32>,
+}
+
 pub struct Session {
     /// perl's arguments (shown in the window title).
     #[allow(dead_code)]
@@ -65,6 +73,8 @@ pub struct Session {
     /// Selected line range (1-based, anchor and head).
     pub selection: Option<(u32, u32)>,
     pub logic: Option<Result<LogicRangeResult, String>>,
+    /// Lines of the selected truth-table row (see `Workspace::select_truth_row`).
+    pub path_highlight: Option<PathHighlight>,
     pub selected_op: Option<u32>,
     pub console: Vec<(Stream, SharedString)>,
     pub breakpoints: Vec<Breakpoint>,
@@ -96,6 +106,7 @@ impl Session {
             ir: None,
             selection: None,
             logic: None,
+            path_highlight: None,
             selected_op: None,
             console: Vec::new(),
             breakpoints: Vec::new(),

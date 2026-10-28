@@ -11,9 +11,10 @@ use logicnav_protocol::SubRef;
 
 use crate::theme::Theme;
 use crate::session::RunState;
+use crate::truth_table::{ColState, RowArea};
 use crate::workspace::{
-    ClearSelection, FocusEval, NavRow, OpTreeMode, RunOrContinue, StepLine, StepOver,
-    ToggleBreakpoint, ToggleOpTreeMode, Workspace,
+    ClearSelection, Dock, FocusEval, NavRow, OpTreeMode, RunOrContinue, StepLine, StepOver,
+    ToggleBreakpoint, ToggleOpTree, ToggleOpTreeMode, ToggleTruthDock, Workspace,
 };
 
 fn workspace_root() -> PathBuf {
@@ -71,6 +72,7 @@ fn select_if_block_shows_truth_table(cx: &mut TestAppContext) {
         Theme::install(cx);
         cx.bind_keys([
             KeyBinding::new("ctrl-t", ToggleOpTreeMode, Some("Workspace")),
+            KeyBinding::new("ctrl-o", ToggleOpTree, Some("Workspace")),
             KeyBinding::new("escape", ClearSelection, Some("Workspace")),
         ]);
     });
@@ -162,7 +164,9 @@ fn select_if_block_shows_truth_table(cx: &mut TestAppContext) {
         assert_eq!(s.ir.as_ref().unwrap().sub_ref, SubRef::Named { name: "main::classify".into() });
     });
 
-    // ctrl-t switches the OpTree to exec order; the first row is the sub's start op
+    // the OpTree is hidden by default; ctrl-o shows it and ctrl-t switches it
+    // to exec order; the first row is the sub's start op
+    cx.simulate_keystrokes("ctrl-o");
     cx.simulate_keystrokes("ctrl-t");
     cx.update(|_, cx| {
         let w = ws.read(cx);
@@ -306,4 +310,104 @@ fn breakpoint_stop_eval_and_step(cx: &mut TestAppContext) {
         assert!(s.stopped.is_none());
         assert!(s.console.iter().any(|(_, l)| l.as_ref() == "both"), "{:?}", s.console);
     });
+}
+
+/// Twelve conditions: the table is enumerated from the row index, columns
+/// fixed or hidden shrink it, a row click colours the source, and the
+/// panel survives moving to the right of the source.
+#[gpui::test]
+fn many_conds_table_shrinks(cx: &mut TestAppContext) {
+    // SAFETY: single-threaded test setup before the worker is spawned
+    unsafe { std::env::set_var("LOGICNAV_WORKER", worker_binary()) };
+    let script = workspace_root().join("examples/perl/many_conds.pl").to_string_lossy().into_owned();
+
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        Theme::install(cx);
+        cx.bind_keys([
+            KeyBinding::new("ctrl-shift-t", ToggleTruthDock, Some("Workspace")),
+            KeyBinding::new("escape", ClearSelection, Some("Workspace")),
+        ]);
+    });
+    let (ws, cx) = cx.add_window_view(|_, cx| Workspace::new(vec![script.clone()], cx));
+    cx.update(|window, cx| {
+        let h = ws.read(cx).focus_handle_for_test();
+        window.focus(&h);
+    });
+    wait_until(cx, "the program to load", |cx| {
+        cx.update(|_, cx| {
+            let s = &ws.read(cx).session;
+            s.current_source().is_some() && !s.subs.is_empty() && s.ir.is_some()
+        })
+    });
+
+    // select the guards (lines 7-13)
+    let x = px(NAV_W + 160.);
+    cx.simulate_mouse_down(point(x, source_line_y(7)), MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(point(x, source_line_y(7)), MouseButton::Left, Modifiers::default());
+    let shift = Modifiers { shift: true, ..Default::default() };
+    cx.simulate_mouse_down(point(x, source_line_y(13)), MouseButton::Left, shift);
+    cx.simulate_mouse_up(point(x, source_line_y(13)), MouseButton::Left, shift);
+    cx.executor().advance_clock(Duration::from_millis(300));
+    wait_until(cx, "the truth table", |cx| cx.update(|_, cx| ws.read(cx).session.logic.is_some()));
+    let ws2 = ws.clone();
+    let rows = move |cx: &mut VisualTestContext| -> RowArea {
+        cx.update(|_, cx| ws2.update(cx, |w, _| w.truth.as_mut().expect("table").rows()))
+    };
+    let conds = cx.update(|_, cx| ws.read(cx).truth.as_ref().unwrap().spec().conds.clone());
+    assert_eq!(conds.len(), 12, "{conds:?}");
+    assert_eq!(rows(cx), RowArea::Rows(4096));
+    assert!(cx.debug_bounds("truth-row-0").is_some(), "rows are laid out");
+    assert!(cx.debug_bounds("truth-row-4095").is_none(), "only the visible rows exist");
+
+    // header clicks: all → T only → F only → hidden
+    let click = |cx: &mut VisualTestContext, selector: &'static str| {
+        let b = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is laid out"));
+        cx.simulate_mouse_down(b.center(), MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(b.center(), MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+    };
+    click(cx, "truth-col-0");
+    cx.update(|_, cx| assert_eq!(ws.read(cx).truth.as_ref().unwrap().state(0), ColState::FixedTrue));
+    assert_eq!(rows(cx), RowArea::Rows(2048));
+    // the first column is now the former second one
+    click(cx, "truth-col-0");
+    cx.update(|_, cx| assert_eq!(ws.read(cx).truth.as_ref().unwrap().state(1), ColState::FixedTrue));
+    assert_eq!(rows(cx), RowArea::Rows(1024));
+    cx.update(|_, cx| {
+        ws.update(cx, |w, cx| {
+            w.truth_set_col(1, ColState::Shown, cx);
+            w.truth_set_col(0, ColState::Hidden, cx);
+        })
+    });
+    assert_eq!(rows(cx), RowArea::Rows(2048));
+    cx.update(|_, cx| {
+        ws.update(cx, |w, _| {
+            let t = w.truth.as_mut().unwrap();
+            // with `active` hidden, every row may also be "skip"
+            let c = t.outcome(0).clone();
+            assert!(c.is_mixed(), "{c:?}");
+        })
+    });
+
+    // clicking a row colours its outcome and condition lines
+    click(cx, "truth-row-0");
+    cx.update(|_, cx| {
+        let w = ws.read(cx);
+        let h = w.session.path_highlight.as_ref().expect("highlight");
+        assert!(h.outcome_lines.contains(&7), "{h:?}");
+        assert!(h.cond_lines.contains(&7), "{h:?}");
+        assert!(w.truth_selected.is_some());
+    });
+    click(cx, "truth-row-0");
+    cx.update(|_, cx| assert!(ws.read(cx).session.path_highlight.is_none(), "second click deselects"));
+
+    // dock to the right: the table is still there
+    cx.simulate_keystrokes("ctrl-shift-t");
+    cx.update(|_, cx| assert_eq!(ws.read(cx).truth_dock, Dock::Right));
+    assert!(cx.debug_bounds("truth-row-0").is_some());
+    assert!(cx.debug_bounds("source-line-7").is_some());
+
+    cx.simulate_keystrokes("escape");
+    cx.update(|_, cx| assert!(ws.read(cx).truth.is_none()));
 }

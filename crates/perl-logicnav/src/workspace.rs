@@ -8,9 +8,10 @@ use std::time::Duration;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    App, Context, Div, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ScrollHandle, ScrollStrategy, SharedString, Task,
-    UniformListScrollHandle, Window, actions, div, prelude::*, px, uniform_list,
+    App, Context, CursorStyle, Div, FocusHandle, Focusable, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, ScrollStrategy,
+    SharedString, Task, UniformListScrollHandle, Window, actions, div, prelude::*, px,
+    uniform_list,
 };
 use logicnav_protocol::{
     BreakpointParams, BreakpointResult, Call, CallSubResult, ClearBreakpointParams,
@@ -22,6 +23,7 @@ use logicnav_protocol::{
 use crate::scrollbar::{self, ScrollbarDrag};
 use crate::session::{Breakpoint, RunState, Session, SourceText};
 use crate::theme::Theme;
+use crate::truth_table::TruthTable;
 use crate::util::{self, OpRow};
 use crate::worker_client::{self, Stream, WorkerClient, WorkerMsg};
 
@@ -40,9 +42,31 @@ actions!(
         /// Put the cursor in the `perl>` line.
         FocusEval,
         /// Put the cursor in the navigator's filter box.
-        FocusNavFilter
+        FocusNavFilter,
+        /// Move the truth table between the bottom and the right of the source.
+        ToggleTruthDock,
+        ToggleOpTree,
+        ToggleConsole
     ]
 );
+
+/// Where the truth table sits relative to the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dock {
+    Bottom,
+    Right,
+}
+
+/// The sash between the source and the truth table being dragged.
+#[derive(Debug, Clone, Copy)]
+struct SashDrag {
+    start: Point<Pixels>,
+    size: Pixels,
+}
+
+const SASH_W: f32 = 6.;
+const MIN_TRUTH: f32 = 120.;
+const MIN_SOURCE: f32 = 160.;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpTreeMode {
@@ -61,8 +85,20 @@ pub struct Workspace {
     source_scroll: UniformListScrollHandle,
     nav_scroll: UniformListScrollHandle,
     optree_scroll: UniformListScrollHandle,
-    truth_scroll: ScrollHandle,
+    pub(crate) truth_scroll: UniformListScrollHandle,
     console_scroll: ScrollHandle,
+    /// The table built from `session.logic`, with the user's column state.
+    pub(crate) truth: Option<TruthTable>,
+    /// The selected table row as an assignment (survives column changes).
+    pub(crate) truth_selected: Option<Vec<Option<bool>>>,
+    pub(crate) truth_dock: Dock,
+    /// Height of the table when docked at the bottom.
+    truth_h: Pixels,
+    /// Width of the table when docked at the right.
+    truth_w: Pixels,
+    pub(crate) show_optree: bool,
+    pub(crate) show_console: bool,
+    sash_drag: Option<SashDrag>,
     pub(crate) optree_mode: OpTreeMode,
     pub(crate) optree_rows: Arc<Vec<OpRow>>,
     collapsed: HashSet<u32>,
@@ -92,8 +128,16 @@ impl Workspace {
             source_scroll: UniformListScrollHandle::new(),
             nav_scroll: UniformListScrollHandle::new(),
             optree_scroll: UniformListScrollHandle::new(),
-            truth_scroll: ScrollHandle::new(),
+            truth_scroll: UniformListScrollHandle::new(),
             console_scroll: ScrollHandle::new(),
+            truth: None,
+            truth_selected: None,
+            truth_dock: Dock::Bottom,
+            truth_h: px(260.),
+            truth_w: px(460.),
+            show_optree: false,
+            show_console: true,
+            sash_drag: None,
             optree_mode: OpTreeMode::Tree,
             optree_rows: Arc::new(Vec::new()),
             collapsed: HashSet::new(),
@@ -238,7 +282,7 @@ impl Workspace {
     pub fn open_file(&mut self, file: String, line: Option<u32>, cx: &mut Context<Self>) {
         if self.session.current_file.as_deref() != Some(file.as_str()) {
             self.session.selection = None;
-            self.session.logic = None;
+            self.clear_logic();
             self.drag_anchor = None;
         }
         self.session.current_file = Some(file.clone());
@@ -450,7 +494,7 @@ impl Workspace {
     /// Ask the worker for the truth table of the selection, debounced.
     fn request_logic(&mut self, cx: &mut Context<Self>) {
         let (Some(file), Some((lo, hi))) = (self.session.current_file.clone(), self.session.selection_range()) else {
-            self.session.logic = None;
+            self.clear_logic();
             self.pending_logic = None;
             return;
         };
@@ -468,8 +512,7 @@ impl Workspace {
             this.update(cx, |ws, cx| {
                 // only if the selection is still the one asked about
                 if ws.session.selection_range() == Some((lo, hi)) {
-                    ws.session.logic = Some(r);
-                    ws.truth_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                    ws.set_logic(r);
                 }
                 cx.notify();
             })
@@ -479,7 +522,7 @@ impl Workspace {
 
     fn clear_selection(&mut self, _: &ClearSelection, _: &mut Window, cx: &mut Context<Self>) {
         self.session.selection = None;
-        self.session.logic = None;
+        self.clear_logic();
         self.pending_logic = None;
         cx.notify();
     }
@@ -697,7 +740,7 @@ impl Workspace {
     // -------------------------------------------------------- scrollbars
 
     /// Wrap a scrolled element (sized `size_full`) with its scrollbar.
-    fn with_scrollbar(
+    pub(crate) fn with_scrollbar(
         &self,
         inner: impl IntoElement,
         handle: ScrollHandle,
@@ -736,7 +779,7 @@ impl Workspace {
             .children(bar)
     }
 
-    fn on_root_mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_root_mouse_move(&mut self, e: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(d) = &self.scrollbar_drag {
             if e.pressed_button == Some(MouseButton::Left) {
                 d.update(e.position.y);
@@ -745,12 +788,77 @@ impl Workspace {
             }
             cx.notify();
         }
+        if let Some(d) = self.sash_drag {
+            if e.pressed_button == Some(MouseButton::Left) {
+                let viewport = window.viewport_size();
+                match self.truth_dock {
+                    Dock::Bottom => {
+                        let max = viewport.height - px(MIN_SOURCE);
+                        self.truth_h = (d.size + d.start.y - e.position.y).clamp(px(MIN_TRUTH), max);
+                    }
+                    Dock::Right => {
+                        let max = viewport.width - px(MIN_SOURCE);
+                        self.truth_w = (d.size + d.start.x - e.position.x).clamp(px(MIN_TRUTH), max);
+                    }
+                }
+            } else {
+                self.sash_drag = None;
+            }
+            cx.notify();
+        }
     }
 
     fn on_root_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.scrollbar_drag.take().is_some() {
+        if self.scrollbar_drag.take().is_some() | self.sash_drag.take().is_some() {
             cx.notify();
         }
+    }
+
+    fn toggle_truth_dock(&mut self, _: &ToggleTruthDock, _: &mut Window, cx: &mut Context<Self>) {
+        self.truth_dock = match self.truth_dock {
+            Dock::Bottom => Dock::Right,
+            Dock::Right => Dock::Bottom,
+        };
+        cx.notify();
+    }
+
+    fn toggle_optree(&mut self, _: &ToggleOpTree, _: &mut Window, cx: &mut Context<Self>) {
+        self.show_optree = !self.show_optree;
+        cx.notify();
+    }
+
+    fn toggle_console(&mut self, _: &ToggleConsole, _: &mut Window, cx: &mut Context<Self>) {
+        self.show_console = !self.show_console;
+        cx.notify();
+    }
+
+    /// The draggable strip between the source and the truth table.
+    fn render_sash(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = Theme::get(cx);
+        let (border, accent) = (t.border, t.accent);
+        let dock = self.truth_dock;
+        let size = match dock {
+            Dock::Bottom => self.truth_h,
+            Dock::Right => self.truth_w,
+        };
+        div()
+            .id("truth-sash")
+            .flex_shrink_0()
+            .bg(border)
+            .hover(|d| d.bg(accent))
+            .when(self.sash_drag.is_some(), |d| d.bg(accent))
+            .map(|d| match dock {
+                Dock::Bottom => d.h(px(SASH_W)).w_full().cursor(CursorStyle::ResizeUpDown),
+                Dock::Right => d.w(px(SASH_W)).h_full().cursor(CursorStyle::ResizeLeftRight),
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |ws, e: &MouseDownEvent, _, cx| {
+                    ws.sash_drag = Some(SashDrag { start: e.position, size });
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
     }
 
     /// `eval` the input line in the worker; the result goes to the console.
@@ -816,6 +924,25 @@ impl Workspace {
                 })
                 .child(label)
         };
+        let toggle = |label: &'static str, on: bool, action: Box<dyn gpui::Action>| {
+            div()
+                .id(label)
+                .px_2()
+                .h(px(20.))
+                .flex()
+                .items_center()
+                .rounded_sm()
+                .bg(bg)
+                .text_color(if on { accent } else { muted })
+                .cursor_pointer()
+                .hover(|d| d.bg(gpui::hsla(0., 0., 1., 0.12)))
+                .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+                .child(label)
+        };
+        let dock_label = match self.truth_dock {
+            Dock::Bottom => "Table: below (ctrl-shift-t)",
+            Dock::Right => "Table: right (ctrl-shift-t)",
+        };
         let stop = self.session.stopped.as_ref().map(|s| {
             let name = self
                 .session
@@ -840,6 +967,10 @@ impl Workspace {
             .child(button("● Breakpoint (F9)", self.session.current_file.is_some(), Box::new(ToggleBreakpoint)))
             .child(div().text_color(muted).child(state.label()))
             .when_some(stop, |d, s| d.child(div().text_color(accent).child(s)))
+            .child(div().flex_1())
+            .child(toggle(dock_label, true, Box::new(ToggleTruthDock)))
+            .child(toggle("OpTree (ctrl-o)", self.show_optree, Box::new(ToggleOpTree)))
+            .child(toggle("Output (ctrl-p)", self.show_console, Box::new(ToggleConsole)))
     }
 
     fn render_eval_line(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1077,6 +1208,8 @@ impl Workspace {
         let (mono, fg, gutter_fg, cop_bg, sel_bg, op_bg, muted) =
             (t.mono_font.clone(), t.fg, t.gutter_fg, t.cop_line_bg, t.selection_bg, t.current_op_bg, t.muted_fg);
         let (stop_bg, bp_fg) = (t.stop_line_bg, t.breakpoint_fg);
+        let (hl_outcome, hl_cond, hl_stmt) = (t.hl_outcome_bg, t.hl_cond_bg, t.hl_stmt_bg);
+        let hl = self.session.path_highlight.clone();
         let src = self.session.current_source().cloned();
         let count = src.as_ref().map(|s| s.lines.len()).unwrap_or(0);
         let sel = self.session.selection_range();
@@ -1102,6 +1235,7 @@ impl Workspace {
             .flex_col()
             .flex_1()
             .min_h_0()
+            .min_w_0()
             .child(panel_title(&title, muted))
             .child(self.with_scrollbar(
                 uniform_list(
@@ -1113,8 +1247,21 @@ impl Workspace {
                         for ix in range {
                             let line = ix as u32 + 1;
                             let in_sel = sel.is_some_and(|(a, b)| a <= line && line <= b);
+                            let hl_bg = hl.as_ref().and_then(|h| {
+                                if h.outcome_lines.contains(&line) {
+                                    Some(hl_outcome)
+                                } else if h.cond_lines.contains(&line) {
+                                    Some(hl_cond)
+                                } else if h.stmt_lines.contains(&line) {
+                                    Some(hl_stmt)
+                                } else {
+                                    None
+                                }
+                            });
                             let bg = if stop_line == Some(line) {
                                 Some(stop_bg)
+                            } else if hl_bg.is_some() {
+                                hl_bg
                             } else if in_sel {
                                 Some(sel_bg)
                             } else if op_line == Some(line) {
@@ -1308,66 +1455,6 @@ impl Workspace {
             ))
     }
 
-    fn render_truth_table(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = Theme::get(cx);
-        let (mono, fg, muted, accent, border, panel_bg) =
-            (t.mono_font.clone(), t.fg, t.muted_fg, t.accent, t.border, t.panel_bg);
-        let mut title = String::from("Truth table");
-        let mut lines: Vec<(SharedString, Option<u32>)> = Vec::new();
-        match (&self.session.logic, self.session.selection_range()) {
-            (None, None) => lines.push(("Select lines in the source to see their logic.".into(), None)),
-            (None, Some(_)) => lines.push(("…".into(), None)),
-            (Some(Err(e)), _) => lines.push((format!("{e}").into(), None)),
-            (Some(Ok(r)), _) => {
-                let rl = &r.range;
-                title = format!(
-                    "Truth table — {} L{}-{}{}{}",
-                    r.target_name,
-                    rl.lines.0,
-                    rl.lines.1,
-                    if rl.snapped { " (snapped to whole statements)" } else { "" },
-                    if rl.in_block_of.is_some() { " [inside a block]" } else { "" },
-                );
-                lines = truth_table_lines(&rl.logic);
-            }
-        }
-        div()
-            .flex()
-            .flex_col()
-            .h(px(240.))
-            .bg(panel_bg)
-            .border_t_1()
-            .border_color(border)
-            .child(panel_title(&title, muted))
-            .child(self.with_scrollbar(
-                div()
-                    .id("truth")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.truth_scroll)
-                    .px_2()
-                    .font_family(mono)
-                    .text_size(px(12.))
-                    .text_color(fg)
-                    .children(lines.into_iter().enumerate().map(|(i, (text, line))| {
-                        let base = div().id(i).h(px(17.)).whitespace_nowrap().child(text);
-                        match line {
-                            Some(l) => base
-                                .cursor_pointer()
-                                .hover(|d| d.text_color(accent))
-                                .on_click(cx.listener(move |ws, _, _, cx| {
-                                    ws.reveal_line(l);
-                                    cx.notify();
-                                })),
-                            None => base,
-                        }
-                    })),
-                self.truth_scroll.clone(),
-                window,
-                cx,
-            ))
-    }
-
     fn render_console(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::get(cx);
         let (mono, fg, muted, border, bg) = (t.mono_font.clone(), t.fg, t.muted_fg, t.border, t.bg);
@@ -1492,7 +1579,7 @@ fn line_edit(text: &mut String, e: &KeyDownEvent) -> LineEdit {
     }
 }
 
-fn panel_title(title: &str, color: gpui::Hsla) -> impl IntoElement {
+pub(crate) fn panel_title(title: &str, color: gpui::Hsla) -> impl IntoElement {
     div()
         .h(px(22.))
         .px_2()
@@ -1502,69 +1589,6 @@ fn panel_title(title: &str, color: gpui::Hsla) -> impl IntoElement {
         .text_color(color)
         .whitespace_nowrap()
         .child(title.to_string())
-}
-
-/// The table as `examples/truth_table.pl` prints it, one line per entry,
-/// with the source line a row refers to (for click-to-reveal).
-fn truth_table_lines(l: &inspect_core::passes::logic::LogicSpec) -> Vec<(SharedString, Option<u32>)> {
-    let outcome = |i: usize, p: &inspect_core::passes::logic::PathOutcome| {
-        let exprs = p.exprs.join(", ");
-        let what = if exprs.is_empty() { p.kind.clone() } else { format!("{} {exprs}", p.kind) };
-        match p.line {
-            Some(l) => format!("#{i} L{l} {what}"),
-            None => format!("#{i} {what}"),
-        }
-    };
-    let mut out: Vec<(SharedString, Option<u32>)> = Vec::new();
-    if l.conds.is_empty() {
-        out.push(("no conditions; outcomes:".into(), None));
-        for (i, p) in l.paths.iter().enumerate() {
-            out.push((format!("  {}", outcome(i, p)).into(), p.line));
-        }
-    } else if let Some(table) = &l.table {
-        let w: Vec<usize> = l.conds.iter().map(|c| c.chars().count().max(1)).collect();
-        let header: Vec<String> = l.conds.iter().zip(&w).map(|(c, w)| format!("{c:<w$}")).collect();
-        out.push((format!("{} | outcome", header.join(" | ")).into(), None));
-        out.push((format!("{}-+--------", w.iter().map(|w| "-".repeat(*w)).collect::<Vec<_>>().join("-+-")).into(), None));
-        for row in table {
-            let cells: Vec<String> = row
-                .inputs
-                .iter()
-                .zip(&w)
-                .map(|(v, w)| format!("{:<w$}", if *v { "T" } else { "F" }))
-                .collect();
-            let (o, line) = match row.path {
-                Some(i) => (outcome(i, &l.paths[i]), l.paths[i].line),
-                None => ("-".to_string(), None),
-            };
-            out.push((format!("{} | {o}", cells.join(" | ")).into(), line));
-        }
-    } else {
-        out.push((format!("{} conditions exceed the truth-table limit; paths:", l.conds.len()).into(), None));
-        for (i, p) in l.paths.iter().enumerate() {
-            let when: Vec<String> = p
-                .when
-                .iter()
-                .map(|lit| format!("{}{}", if lit.value { "" } else { "!" }, l.conds[lit.cond]))
-                .collect();
-            let when = if when.is_empty() { "(always)".to_string() } else { when.join(" && ") };
-            out.push((format!("  {:<44} when {when}", outcome(i, p)).into(), p.line));
-        }
-    }
-    let with: Vec<usize> = (0..l.paths.len()).filter(|i| !l.paths[*i].stmts.is_empty()).collect();
-    if !with.is_empty() {
-        out.push(("".into(), None));
-        out.push(("paths with side effects:".into(), None));
-        for i in with {
-            let p = &l.paths[i];
-            out.push((format!("  {}", outcome(i, p)).into(), p.line));
-            for s in &p.stmts {
-                let line = s.line.map(|l| format!("L{l} ")).unwrap_or_default();
-                out.push((format!("      {line}{}", s.text).into(), s.line));
-            }
-        }
-    }
-    out
 }
 
 impl Workspace {
@@ -1577,6 +1601,30 @@ impl Workspace {
 impl Focusable for Workspace {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus.clone()
+    }
+}
+
+impl Workspace {
+    /// Source and truth table, stacked or side by side.
+    fn render_center(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let (truth_h, truth_w) = (self.truth_h, self.truth_w);
+        match self.truth_dock {
+            Dock::Bottom => div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .child(self.render_source(window, cx))
+                .child(self.render_sash(cx))
+                .child(div().flex_shrink_0().h(truth_h).flex().flex_col().child(self.render_truth_table(window, cx))),
+            Dock::Right => div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .child(self.render_source(window, cx))
+                .child(self.render_sash(cx))
+                .child(div().flex_shrink_0().w(truth_w).flex().flex_col().child(self.render_truth_table(window, cx))),
+        }
     }
 }
 
@@ -1596,6 +1644,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_breakpoint_action))
             .on_action(cx.listener(Self::focus_eval))
             .on_action(cx.listener(Self::focus_nav_filter))
+            .on_action(cx.listener(Self::toggle_truth_dock))
+            .on_action(cx.listener(Self::toggle_optree))
+            .on_action(cx.listener(Self::toggle_console))
             .on_mouse_move(cx.listener(Self::on_root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
             .flex()
@@ -1618,13 +1669,12 @@ impl Render for Workspace {
                             .flex_1()
                             .min_w_0()
                             .child(self.render_toolbar(cx))
-                            .child(self.render_source(window, cx))
-                            .child(self.render_truth_table(window, cx)),
+                            .child(self.render_center(window, cx)),
                     )
-                    .child(self.render_optree(window, cx)),
+                    .when(self.show_optree, |d| d.child(self.render_optree(window, cx))),
             )
             .child(self.render_eval_line(window, cx))
-            .child(self.render_console(window, cx))
+            .when(self.show_console, |d| d.child(self.render_console(window, cx)))
             .child(self.render_status(cx))
     }
 }
@@ -1632,67 +1682,11 @@ impl Render for Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use inspect_core::passes::logic::{CondLit, LogicSpec, PathOutcome, StmtRef, TableRow};
-
-    fn spec() -> LogicSpec {
-        LogicSpec {
-            conds: vec!["$x".into(), "$y".into()],
-            paths: vec![
-                PathOutcome {
-                    line: Some(3),
-                    kind: "return".into(),
-                    exprs: vec!["0".into()],
-                    when: vec![CondLit { cond: 0, value: false }],
-                    stmts: vec![],
-                },
-                PathOutcome {
-                    line: Some(7),
-                    kind: "fallthrough".into(),
-                    exprs: vec![],
-                    when: vec![CondLit { cond: 0, value: true }, CondLit { cond: 1, value: true }],
-                    stmts: vec![StmtRef { line: Some(6), text: "note()".into() }],
-                },
-            ],
-            table: Some(vec![
-                TableRow { inputs: vec![false, false], path: Some(0) },
-                TableRow { inputs: vec![false, true], path: Some(0) },
-                TableRow { inputs: vec![true, false], path: None },
-                TableRow { inputs: vec![true, true], path: Some(1) },
-            ]),
-        }
-    }
-
-    #[test]
-    fn table_lines_follow_truth_table_pl() {
-        let lines: Vec<(String, Option<u32>)> = truth_table_lines(&spec())
-            .into_iter()
-            .map(|(s, l)| (s.to_string(), l))
-            .collect();
-        assert_eq!(lines[0], ("$x | $y | outcome".to_string(), None));
-        assert_eq!(lines[1], ("---+----+--------".to_string(), None));
-        assert_eq!(lines[2], ("F  | F  | #0 L3 return 0".to_string(), Some(3)));
-        assert_eq!(lines[4], ("T  | F  | -".to_string(), None));
-        assert_eq!(lines[5], ("T  | T  | #1 L7 fallthrough".to_string(), Some(7)));
-        assert_eq!(lines[7].0, "paths with side effects:");
-        assert_eq!(lines[8], ("  #1 L7 fallthrough".to_string(), Some(7)));
-        assert_eq!(lines[9], ("      L6 note()".to_string(), Some(6)));
-    }
-
     #[test]
     fn short_path_keeps_eval_shape() {
         assert_eq!(short_path("/a/b/Util.pm"), "Util.pm");
         assert_eq!(short_path("(eval 5)[/usr/lib/perl5/Carp.pm:116]"), "(eval 5)[Carp.pm:116]");
         assert_eq!(short_path("(eval 7)"), "(eval 7)");
         assert_eq!(short_path("-e"), "-e");
-    }
-
-    #[test]
-    fn too_many_conds_lists_paths() {
-        let mut s = spec();
-        s.table = None;
-        let lines = truth_table_lines(&s);
-        assert!(lines[0].0.contains("exceed"));
-        assert!(lines[1].0.contains("when !$x"));
-        assert!(lines[2].0.contains("when $x && $y"));
     }
 }

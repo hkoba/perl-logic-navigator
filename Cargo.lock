@@ -3322,9 +3322,9 @@ dependencies = [
 
 [[package]]
 name = "libperl-sys"
-version = "0.4.5"
+version = "0.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c5f80a47cbeaeb9f672f3d9122083d44a26f90426afd96c659d718af809e02ab"
+checksum = "d1b046a7f0976d4703653690996893bc25ecfde94ef9d5feb191d1feb8727d4a"
 dependencies = [
  "bindgen 0.72.1",
  "libc",

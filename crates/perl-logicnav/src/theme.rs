@@ -26,6 +26,14 @@ pub struct Theme {
     pub button_bg: Hsla,
     pub button_disabled_fg: Hsla,
     pub scrollbar: Hsla,
+    /// Background of header chips (fixed / hidden conditions).
+    pub chip_bg: Hsla,
+    /// Text of a truth-table row with several outcomes.
+    pub mixed_fg: Hsla,
+    /// Source lines of the selected truth-table row.
+    pub hl_outcome_bg: Hsla,
+    pub hl_cond_bg: Hsla,
+    pub hl_stmt_bg: Hsla,
 }
 
 impl Global for Theme {}
@@ -79,6 +87,11 @@ impl Theme {
             button_bg: rgb(0x3a3a50).into(),
             button_disabled_fg: rgb(0x5e5e6a).into(),
             scrollbar: hsla(0., 0., 1., 0.4),
+            chip_bg: rgb(0x3a3a50).into(),
+            mixed_fg: hsla(0.08, 0.9, 0.7, 1.),
+            hl_outcome_bg: hsla(0.95, 0.7, 0.45, 0.6),
+            hl_cond_bg: hsla(0.55, 0.8, 0.45, 0.55),
+            hl_stmt_bg: hsla(0.75, 0.5, 0.45, 0.45),
         });
     }
 

@@ -9,6 +9,8 @@
 mod scrollbar;
 mod session;
 mod theme;
+mod truth_table;
+mod truth_view;
 #[cfg(test)]
 mod ui_tests;
 mod util;
@@ -22,7 +24,7 @@ use gpui::{
 use theme::Theme;
 use workspace::{
     ClearSelection, FocusEval, FocusNavFilter, Quit, RunOrContinue, StepLine, StepOver,
-    ToggleBreakpoint, ToggleOpTreeMode, Workspace,
+    ToggleBreakpoint, ToggleConsole, ToggleOpTree, ToggleOpTreeMode, ToggleTruthDock, Workspace,
 };
 
 fn main() {
@@ -51,6 +53,9 @@ fn main() {
             KeyBinding::new("f9", ToggleBreakpoint, Some("Workspace")),
             KeyBinding::new("ctrl-e", FocusEval, Some("Workspace")),
             KeyBinding::new("ctrl-f", FocusNavFilter, Some("Workspace")),
+            KeyBinding::new("ctrl-shift-t", ToggleTruthDock, Some("Workspace")),
+            KeyBinding::new("ctrl-o", ToggleOpTree, Some("Workspace")),
+            KeyBinding::new("ctrl-p", ToggleConsole, Some("Workspace")),
             KeyBinding::new("ctrl-q", Quit, None),
         ]);
         cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
