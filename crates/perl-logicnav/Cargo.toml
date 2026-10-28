@@ -10,6 +10,11 @@ publish = false
 logicnav-protocol = { path = "../logicnav-protocol" }
 inspect-core = { path = "../../../perl-LibPerlRs-Inspect/crates/inspect-core" }
 gpui = "0.2.2"
+# the same versions gpui uses: the truth-table header labels are rasterised
+# at the window's scale factor and handed to gpui as pixels
+resvg = "0.45"
+image = { version = "0.25", default-features = false }
+smallvec = "1"
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

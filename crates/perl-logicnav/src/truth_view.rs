@@ -4,12 +4,12 @@
 //! only the visible rows are ever computed. Clicking a row colours the
 //! source lines it depends on.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use gpui::{
-    App, Context, Div, Hsla, Image, ImageFormat, ImageSource, ListHorizontalSizingBehavior,
-    MouseButton, MouseDownEvent, ObjectFit, ScrollStrategy, SharedString, Window, div, img, point,
-    prelude::*, px, uniform_list,
+    Context, Div, Hsla, ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, ObjectFit,
+    RenderImage, ScrollStrategy, SharedString, Window, div, img, point, prelude::*, px,
+    uniform_list,
 };
 use logicnav_protocol::LogicRangeResult;
 
@@ -42,17 +42,56 @@ fn xml_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// The colour as an SVG `fill`. gpui 0.2.2 copies a rasterised SVG's
-/// pixels into the frame as RGBA where the frame expects BGRA, so red
-/// and blue are written swapped to come out right.
+/// The colour as an SVG `fill`.
 fn svg_fill(c: Hsla) -> String {
     let rgba = gpui::Rgba::from(c);
     format!(
         "#{:02x}{:02x}{:02x}",
-        (rgba.b * 255.).round() as u8,
+        (rgba.r * 255.).round() as u8,
         (rgba.g * 255.).round() as u8,
-        (rgba.r * 255.).round() as u8
+        (rgba.b * 255.).round() as u8
     )
+}
+
+fn svg_options() -> &'static resvg::usvg::Options<'static> {
+    static OPTIONS: OnceLock<resvg::usvg::Options<'static>> = OnceLock::new();
+    OPTIONS.get_or_init(|| {
+        let mut o = resvg::usvg::Options::default();
+        o.fontdb_mut().load_system_fonts();
+        o
+    })
+}
+
+/// The SVG rasterised at `scale` device pixels per SVG unit, as straight
+/// alpha BGRA (what gpui's image atlas takes). Drawn into a box of the
+/// SVG's size in logical pixels, it lands on the screen pixel for pixel;
+/// gpui's own SVG images are rasterised at 2x and resampled, which blurs
+/// small rotated text.
+fn rasterize(svg: &str, scale: f32) -> Option<Arc<RenderImage>> {
+    use resvg::tiny_skia::{Pixmap, Transform};
+    let tree = resvg::usvg::Tree::from_str(svg, svg_options()).ok()?;
+    let size = tree.size();
+    let (w, h) = (
+        (size.width() * scale).ceil() as u32,
+        (size.height() * scale).ceil() as u32,
+    );
+    let mut pixmap = Pixmap::new(w, h)?;
+    resvg::render(&tree, Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+    let mut data = pixmap.take();
+    for p in data.chunks_exact_mut(4) {
+        p.swap(0, 2);
+        // tiny-skia premultiplies; gpui wants straight alpha
+        if p[3] > 0 && p[3] < 255 {
+            let a = p[3] as f32 / 255.;
+            for c in &mut p[..3] {
+                *c = (*c as f32 / a).round().min(255.) as u8;
+            }
+        }
+    }
+    let buffer = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(w, h, data)?;
+    let frames: smallvec::SmallVec<[image::Frame; 1]> =
+        smallvec::smallvec![image::Frame::new(buffer)];
+    Some(Arc::new(RenderImage::new(frames)))
 }
 
 fn svg_text_attrs(font: &str, fill: &str, bold: bool) -> String {
@@ -73,7 +112,9 @@ fn header_svg(labels: &[(f32, String)], w: f32, h: f32, color: &str, font: &str)
         h.ceil()
     );
     let y = h - BASELINE_UP;
-    let attrs = svg_text_attrs(font, color, false);
+    // bold: at 45° the thin strokes of the regular weight anti-alias
+    // into a grey that is hard to read
+    let attrs = svg_text_attrs(font, color, true);
     for (x, text) in labels {
         out.push_str(&format!(
             r#"<text x="{x:.1}" y="{y:.1}" {attrs} transform="rotate(-45 {x:.1} {y:.1})">{}</text>"#,
@@ -249,21 +290,21 @@ impl Workspace {
         });
     }
 
-    /// The image of an SVG, cached by its text so the same text keeps the
-    /// same image (gpui caches rasterised images by the image's id, which
-    /// `Image::from_bytes` derives from the bytes).
-    fn svg_image(&mut self, svg: String, cx: &mut App) -> Arc<Image> {
-        if let Some(image) = self.header_images.get(&svg) {
-            return image.clone();
+    /// The image of an SVG at the window's scale, cached by its text.
+    fn svg_image(&mut self, svg: String, window: &mut Window, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+        let scale = window.scale_factor();
+        let key = format!("{scale}\n{svg}");
+        if let Some(image) = self.header_images.get(&key) {
+            return Some(image.clone());
         }
         if self.header_images.len() >= MAX_HEADER_IMAGES {
             for (_, image) in self.header_images.drain() {
-                ImageSource::Image(image).remove_asset(cx);
+                cx.drop_image(image, Some(window));
             }
         }
-        let image = Arc::new(Image::from_bytes(ImageFormat::Svg, svg.clone().into_bytes()));
-        self.header_images.insert(svg, image.clone());
-        image
+        let image = rasterize(&svg, scale)?;
+        self.header_images.insert(key, image.clone());
+        Some(image)
     }
 
     pub(crate) fn render_truth_table(
@@ -517,25 +558,25 @@ impl Workspace {
             }
             let total = x + HEADER_H;
             let svg = header_svg(&labels, total, HEADER_H, &svg_fill(fg), &mono);
-            let image = self.svg_image(svg, cx);
-            let hover = self.header_hover.and_then(|j| labels.get(j)).map(|(lx, text)| {
+            let image = self.svg_image(svg, window, cx);
+            let hover = self.header_hover.and_then(|j| labels.get(j)).and_then(|(lx, text)| {
                 let svg = hover_svg(text, advance, HEADER_H, &svg_fill(fg), &svg_fill(chip_bg), &mono);
-                (lx - HOVER_PAD, self.svg_image(svg, cx))
+                Some((lx - HOVER_PAD, self.svg_image(svg, window, cx)?))
             });
             div()
                 .relative()
                 .h(px(HEADER_H))
                 .w(px(total))
                 .ml(x_offset)
-                .child(
+                .children(image.map(|image| {
                     img(image)
                         .absolute()
                         .left_0()
                         .bottom_0()
                         .w(px(total))
                         .h(px(HEADER_H))
-                        .object_fit(ObjectFit::Fill),
-                )
+                        .object_fit(ObjectFit::Fill)
+                }))
                 .children(hover.map(|(left, image)| {
                     img(image)
                         .absolute()
@@ -748,7 +789,7 @@ mod tests {
         assert!(svg.contains("$a &lt; 1</text>"));
         assert!(svg.contains("$h{&quot;k&quot;} &amp;&amp; $b</text>"));
         assert!(svg.contains(r#"transform="rotate(-45 28.8 114.0)""#), "{svg}");
-        assert!(svg.contains(r#"font-weight="normal""#));
+        assert!(svg.contains(r#"font-weight="bold""#));
         assert_eq!(svg.matches("<text").count(), 2);
     }
 
@@ -764,7 +805,20 @@ mod tests {
     }
 
     #[test]
-    fn svg_fill_swaps_red_and_blue() {
-        assert_eq!(svg_fill(gpui::rgb(0x7aa2f7).into()), "#f7a27a");
+    fn svg_fill_is_rrggbb() {
+        assert_eq!(svg_fill(gpui::rgb(0x7aa2f7).into()), "#7aa2f7");
+    }
+
+    #[test]
+    fn rasterize_scales_swaps_and_unpremultiplies() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="4"><rect x="0" y="0" width="5" height="4" fill="#ff8000"/><rect x="5" y="0" width="5" height="4" fill="#ff8000" fill-opacity="0.5"/></svg>"##;
+        let image = rasterize(svg, 2.).unwrap();
+        assert_eq!(image.size(0), gpui::size(gpui::DevicePixels(20), gpui::DevicePixels(8)));
+        let bytes = image.as_bytes(0).unwrap();
+        assert_eq!(&bytes[..4], &[0, 128, 255, 255], "BGRA");
+        // a half-transparent pixel keeps its colour (straight alpha)
+        let p = &bytes[(10 + 5) * 4..][..4];
+        assert_eq!(p[3], 128);
+        assert!(p[2] >= 253 && (126..=130).contains(&p[1]) && p[0] == 0, "{p:?}");
     }
 }

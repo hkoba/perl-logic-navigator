@@ -94,7 +94,7 @@ pub struct Workspace {
     pub(crate) truth_dock: Dock,
     /// Diagonal column labels of the truth table (and the hovered one's
     /// band), rendered as SVG images keyed by the SVG text.
-    pub(crate) header_images: HashMap<String, std::sync::Arc<gpui::Image>>,
+    pub(crate) header_images: HashMap<String, std::sync::Arc<gpui::RenderImage>>,
     /// Column (index among the free columns) under the mouse.
     pub(crate) header_hover: Option<usize>,
     /// Height of the table when docked at the bottom.
