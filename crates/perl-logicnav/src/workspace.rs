@@ -1,7 +1,7 @@
 //! The one window: navigator | source + truth table | OpTree, console and
 //! status bar. The workspace owns the session and drives the worker.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -92,9 +92,11 @@ pub struct Workspace {
     /// The selected table row as an assignment (survives column changes).
     pub(crate) truth_selected: Option<Vec<Option<bool>>>,
     pub(crate) truth_dock: Dock,
-    /// Diagonal column labels of the truth table, rendered as one SVG
-    /// image, keyed by the SVG text.
-    pub(crate) header_image: Option<(String, std::sync::Arc<gpui::Image>)>,
+    /// Diagonal column labels of the truth table (and the hovered one's
+    /// band), rendered as SVG images keyed by the SVG text.
+    pub(crate) header_images: HashMap<String, std::sync::Arc<gpui::Image>>,
+    /// Column (index among the free columns) under the mouse.
+    pub(crate) header_hover: Option<usize>,
     /// Height of the table when docked at the bottom.
     truth_h: Pixels,
     /// Width of the table when docked at the right.
@@ -136,7 +138,8 @@ impl Workspace {
             truth: None,
             truth_selected: None,
             truth_dock: Dock::Bottom,
-            header_image: None,
+            header_images: HashMap::new(),
+            header_hover: None,
             truth_h: px(260.),
             truth_w: px(460.),
             show_optree: false,

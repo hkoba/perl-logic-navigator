@@ -7,9 +7,9 @@
 use std::sync::Arc;
 
 use gpui::{
-    Context, Div, Hsla, Image, ImageFormat, ListHorizontalSizingBehavior, MouseButton,
-    MouseDownEvent, ObjectFit, ScrollStrategy, Window, div, img, point, prelude::*, px,
-    uniform_list,
+    App, Context, Div, Hsla, Image, ImageFormat, ImageSource, ListHorizontalSizingBehavior,
+    MouseButton, MouseDownEvent, ObjectFit, ScrollStrategy, SharedString, Window, div, img, point,
+    prelude::*, px, uniform_list,
 };
 use logicnav_protocol::LogicRangeResult;
 
@@ -27,6 +27,13 @@ const ROW_H: f32 = 17.;
 /// Height of the diagonal header.
 const HEADER_H: f32 = 120.;
 const FONT_PX: f32 = 12.;
+/// Gap between the table's bottom edge and the labels' baseline.
+const BASELINE_UP: f32 = 6.;
+/// Margin around the hovered label's band, in the overlay image.
+const HOVER_PAD: f32 = 12.;
+/// Distinct header images kept (gpui retains every image it was given,
+/// so the cache is cleared and the assets released beyond this).
+const MAX_HEADER_IMAGES: usize = 64;
 
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -48,28 +55,88 @@ fn svg_fill(c: Hsla) -> String {
     )
 }
 
+fn svg_text_attrs(font: &str, fill: &str, bold: bool) -> String {
+    format!(
+        r#"font-family="{}" font-size="{FONT_PX}" font-weight="{}" fill="{fill}""#,
+        xml_escape(font),
+        if bold { "bold" } else { "normal" }
+    )
+}
+
 /// One SVG with every column label rotated 45° up from its column's left
-/// edge (`labels` = (x in px, text)). gpui rasterises SVG images at 1x,
-/// so the SVG is drawn at twice the size and shown at half.
+/// edge (`labels` = (x in px, text)). The SVG is in logical pixels; gpui
+/// rasterises it at 2x itself.
 fn header_svg(labels: &[(f32, String)], w: f32, h: f32, color: &str, font: &str) -> String {
-    const S: f32 = 2.;
     let mut out = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{}" height="{}">"#,
-        (w * S).ceil(),
-        (h * S).ceil()
+        w.ceil(),
+        h.ceil()
     );
-    let y = (h - 6.) * S;
+    let y = h - BASELINE_UP;
+    let attrs = svg_text_attrs(font, color, false);
     for (x, text) in labels {
-        let x = x * S;
         out.push_str(&format!(
-            r#"<text x="{x:.1}" y="{y:.1}" font-family="{}" font-size="{}" fill="{color}" transform="rotate(-45 {x:.1} {y:.1})">{}</text>"#,
-            xml_escape(font),
-            FONT_PX * S,
+            r#"<text x="{x:.1}" y="{y:.1}" {attrs} transform="rotate(-45 {x:.1} {y:.1})">{}</text>"#,
             xml_escape(text)
         ));
     }
     out.push_str("</svg>");
     out
+}
+
+/// The hovered column's label again, bold on a band, as an overlay the
+/// size of the header; its origin sits `HOVER_PAD` from the left edge.
+fn hover_svg(text: &str, advance: f32, h: f32, color: &str, band: &str, font: &str) -> String {
+    let (ox, oy) = (HOVER_PAD, h - BASELINE_UP);
+    let len = text.chars().count() as f32 * advance;
+    let attrs = svg_text_attrs(font, color, true);
+    format!(
+        concat!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}">"#,
+            r#"<g transform="rotate(-45 {ox:.1} {oy:.1})">"#,
+            r#"<rect x="{rx:.1}" y="{ry:.1}" width="{rw:.1}" height="{rh:.1}" rx="3" fill="{band}"/>"#,
+            r#"<text x="{ox:.1}" y="{oy:.1}" {attrs}>{text}</text></g></svg>"#
+        ),
+        w = (h + 2. * HOVER_PAD).ceil(),
+        h = h.ceil(),
+        ox = ox,
+        oy = oy,
+        band = band,
+        attrs = attrs,
+        rx = ox - 5.,
+        ry = oy - FONT_PX - 1.,
+        rw = len + 10.,
+        rh = FONT_PX + 6.,
+        text = xml_escape(text),
+    )
+}
+
+/// The full condition text (and its line) under the mouse.
+struct CondTip {
+    text: SharedString,
+    line: Option<u32>,
+}
+
+impl Render for CondTip {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = Theme::get(cx);
+        let (mono, fg, muted, border, bg) =
+            (t.mono_font.clone(), t.fg, t.muted_fg, t.border, t.panel_bg);
+        div()
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .rounded_sm()
+            .px_2()
+            .py_1()
+            .font_family(mono)
+            .text_size(px(FONT_PX))
+            .text_color(fg)
+            .child(self.text.clone())
+            .when_some(self.line, |d, l| {
+                d.child(div().text_color(muted).child(format!("L{l}")))
+            })
+    }
 }
 
 fn col_text(cond: &str) -> String {
@@ -180,6 +247,23 @@ impl Workspace {
             stmt_lines: h.stmt_lines.iter().copied().collect(),
             outcome_lines: h.outcome_lines.iter().map(|(_, l)| *l).collect(),
         });
+    }
+
+    /// The image of an SVG, cached by its text so the same text keeps the
+    /// same image (gpui caches rasterised images by the image's id, which
+    /// `Image::from_bytes` derives from the bytes).
+    fn svg_image(&mut self, svg: String, cx: &mut App) -> Arc<Image> {
+        if let Some(image) = self.header_images.get(&svg) {
+            return image.clone();
+        }
+        if self.header_images.len() >= MAX_HEADER_IMAGES {
+            for (_, image) in self.header_images.drain() {
+                ImageSource::Image(image).remove_asset(cx);
+            }
+        }
+        let image = Arc::new(Image::from_bytes(ImageFormat::Svg, svg.clone().into_bytes()));
+        self.header_images.insert(svg, image.clone());
+        image
     }
 
     pub(crate) fn render_truth_table(
@@ -379,11 +463,16 @@ impl Workspace {
                 .get(c)
                 .and_then(|s| s.first())
                 .and_then(|s| s.line);
+            let full: SharedString = spec.conds[c].clone().into();
             div()
                 .id(("truth-col", j))
                 .debug_selector(move || format!("truth-col-{j}"))
                 .flex_shrink_0()
                 .cursor_pointer()
+                .tooltip(move |_, cx| {
+                    let text = full.clone();
+                    cx.new(|_| CondTip { text, line: site_line }).into()
+                })
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |ws, e: &MouseDownEvent, _, cx| {
@@ -400,31 +489,39 @@ impl Workspace {
         };
         let header: Div = if diagonal {
             // narrow columns; the condition texts go up at 45° from each
-            // column's left edge, drawn as one SVG image under the hit strips
+            // column's left edge, drawn as one SVG image under the hit
+            // strips. The hovered label is drawn again, bold on a band,
+            // in a small overlay image at its column.
             let mut x = 0f32;
             let mut labels = Vec::new();
             let mut cells = Vec::new();
             for (j, (&c, &w)) in free.iter().zip(&widths).enumerate() {
                 let cell_w = advance * (w + 3) as f32;
                 labels.push((x + advance * 0.5, texts[j].clone()));
-                cells.push(
-                    col_click(j, c)
-                        .w(px(cell_w))
-                        .h_full()
-                        .hover(|d| d.bg(gpui::hsla(0., 0., 1., 0.1))),
-                );
+                cells.push(col_click(j, c).w(px(cell_w)).h_full().on_hover(cx.listener(
+                    move |ws, hovered: &bool, _, cx| {
+                        let now = if *hovered {
+                            Some(j)
+                        } else if ws.header_hover == Some(j) {
+                            None
+                        } else {
+                            ws.header_hover
+                        };
+                        if ws.header_hover != now {
+                            ws.header_hover = now;
+                            cx.notify();
+                        }
+                    },
+                )));
                 x += cell_w;
             }
             let total = x + HEADER_H;
-            let svg = header_svg(&labels, total, HEADER_H, &svg_fill(accent), &mono);
-            let image = match &self.header_image {
-                Some((key, image)) if *key == svg => image.clone(),
-                _ => {
-                    let image = Arc::new(Image::from_bytes(ImageFormat::Svg, svg.clone().into_bytes()));
-                    self.header_image = Some((svg, image.clone()));
-                    image
-                }
-            };
+            let svg = header_svg(&labels, total, HEADER_H, &svg_fill(fg), &mono);
+            let image = self.svg_image(svg, cx);
+            let hover = self.header_hover.and_then(|j| labels.get(j)).map(|(lx, text)| {
+                let svg = hover_svg(text, advance, HEADER_H, &svg_fill(fg), &svg_fill(chip_bg), &mono);
+                (lx - HOVER_PAD, self.svg_image(svg, cx))
+            });
             div()
                 .relative()
                 .h(px(HEADER_H))
@@ -439,6 +536,15 @@ impl Workspace {
                         .h(px(HEADER_H))
                         .object_fit(ObjectFit::Fill),
                 )
+                .children(hover.map(|(left, image)| {
+                    img(image)
+                        .absolute()
+                        .left(px(left))
+                        .bottom_0()
+                        .w(px(HEADER_H + 2. * HOVER_PAD))
+                        .h(px(HEADER_H))
+                        .object_fit(ObjectFit::Fill)
+                }))
                 .child(
                     div()
                         .absolute()
@@ -630,7 +736,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn header_svg_escapes_and_scales() {
+    fn header_svg_escapes_and_places() {
         let svg = header_svg(
             &[(0., "$a < 1".into()), (28.8, "$h{\"k\"} && $b".into())],
             300.,
@@ -638,11 +744,23 @@ mod tests {
             "#f7a27a",
             "Adwaita Mono",
         );
-        assert!(svg.starts_with(r#"<svg xmlns="http://www.w3.org/2000/svg" width="600" height="240">"#));
+        assert!(svg.starts_with(r#"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="120">"#));
         assert!(svg.contains("$a &lt; 1</text>"));
         assert!(svg.contains("$h{&quot;k&quot;} &amp;&amp; $b</text>"));
-        assert!(svg.contains(r#"transform="rotate(-45 57.6 228.0)""#), "{svg}");
+        assert!(svg.contains(r#"transform="rotate(-45 28.8 114.0)""#), "{svg}");
+        assert!(svg.contains(r#"font-weight="normal""#));
         assert_eq!(svg.matches("<text").count(), 2);
+    }
+
+    #[test]
+    fn hover_svg_bands_the_label() {
+        let svg = hover_svg("$a < 1", 7.2, HEADER_H, "#ffffff", "#50503a", "Adwaita Mono");
+        assert!(svg.starts_with(r#"<svg xmlns="http://www.w3.org/2000/svg" width="144" height="120">"#));
+        assert!(svg.contains(r#"<g transform="rotate(-45 12.0 114.0)">"#), "{svg}");
+        // 6 chars × 7.2 + 10 of margin
+        assert!(svg.contains(r#"<rect x="7.0" y="101.0" width="53.2" height="18.0""#), "{svg}");
+        assert!(svg.contains(r#"font-weight="bold""#));
+        assert!(svg.ends_with("$a &lt; 1</text></g></svg>"));
     }
 
     #[test]
