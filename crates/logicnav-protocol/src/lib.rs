@@ -27,7 +27,7 @@ use serde_json::Value;
 
 pub use inspect_core;
 pub use inspect_core::ir::SubIr;
-pub use inspect_core::passes::logic::{self, LogicSpec, RangeLogic};
+pub use inspect_core::passes::logic::{self, Identity, LogicSpec, RangeLogic};
 pub use inspect_core::passes::{StmtSpan, statement_tree};
 
 /// Version of this protocol, exchanged by `hello`.
@@ -333,6 +333,13 @@ pub struct LogicRangeParams {
     pub file: String,
     pub start: u32,
     pub end: u32,
+    /// When two sites are one condition (default `strict`).
+    #[serde(default, skip_serializing_if = "is_strict")]
+    pub identity: Identity,
+}
+
+fn is_strict(i: &Identity) -> bool {
+    *i == Identity::Strict
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -433,6 +440,7 @@ mod tests {
                 file: "t.pl".into(),
                 start: 5,
                 end: 9,
+                identity: Identity::Strict,
             }),
         };
         let v = serde_json::to_value(&r).unwrap();
@@ -442,6 +450,19 @@ mod tests {
         );
         let back: Request = serde_json::from_value(v).unwrap();
         assert_eq!(back, r);
+        // the identity mode travels as its name and defaults to strict
+        let r = Request {
+            id: 4,
+            call: Call::LogicRange(LogicRangeParams {
+                file: "t.pl".into(),
+                start: 5,
+                end: 9,
+                identity: Identity::Var,
+            }),
+        };
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["params"]["identity"], json!("var"));
+        assert_eq!(serde_json::from_value::<Request>(v).unwrap(), r);
         // unit variants carry no params
         let f: Request = serde_json::from_str(r#"{"id":1,"method":"files"}"#).unwrap();
         assert_eq!(f.call, Call::Files);

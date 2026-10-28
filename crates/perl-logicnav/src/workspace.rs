@@ -16,7 +16,7 @@ use gpui::{
 use logicnav_protocol::{
     BreakpointParams, BreakpointResult, Call, CallSubResult, ClearBreakpointParams,
     EvalStringParams, EventKind, FileInfo, HelloParams, IrResult, LoadParams, LoadResult,
-    LogicRangeParams, LogicRangeResult, PROTOCOL_VERSION, SourceParams, SourceResult,
+    Identity, LogicRangeParams, LogicRangeResult, PROTOCOL_VERSION, SourceParams, SourceResult,
     StackFrame, StoppedParams, SubInfo, SubIrParams, SubRef, SubsParams,
 };
 
@@ -46,7 +46,9 @@ actions!(
         /// Move the truth table between the bottom and the right of the source.
         ToggleTruthDock,
         ToggleOpTree,
-        ToggleConsole
+        ToggleConsole,
+        /// Next way of identifying conditions: strict → expr → var.
+        CycleIdentity
     ]
 );
 
@@ -86,9 +88,13 @@ pub struct Workspace {
     nav_scroll: UniformListScrollHandle,
     optree_scroll: UniformListScrollHandle,
     pub(crate) truth_scroll: UniformListScrollHandle,
+    /// The selected-row band under the table.
+    pub(crate) truth_sel_scroll: ScrollHandle,
     console_scroll: ScrollHandle,
     /// The table built from `session.logic`, with the user's column state.
     pub(crate) truth: Option<TruthTable>,
+    /// The next table is built afresh instead of keeping the column states.
+    pub(crate) truth_fresh: bool,
     /// The selected table row as an assignment (survives column changes).
     pub(crate) truth_selected: Option<Vec<Option<bool>>>,
     pub(crate) truth_dock: Dock,
@@ -105,6 +111,8 @@ pub struct Workspace {
     truth_w: Pixels,
     pub(crate) show_optree: bool,
     pub(crate) show_console: bool,
+    /// How the truth table identifies conditions (see `Identity`).
+    pub(crate) identity: Identity,
     sash_drag: Option<SashDrag>,
     pub(crate) optree_mode: OpTreeMode,
     pub(crate) optree_rows: Arc<Vec<OpRow>>,
@@ -136,17 +144,20 @@ impl Workspace {
             nav_scroll: UniformListScrollHandle::new(),
             optree_scroll: UniformListScrollHandle::new(),
             truth_scroll: UniformListScrollHandle::new(),
+            truth_sel_scroll: ScrollHandle::new(),
             console_scroll: ScrollHandle::new(),
             truth: None,
+            truth_fresh: false,
             truth_selected: None,
             truth_dock: Dock::Bottom,
             header_images: HashMap::new(),
             header_hover: None,
             header_mouse: None,
-            truth_h: px(260.),
+            truth_h: px(320.),
             truth_w: px(460.),
             show_optree: false,
             show_console: true,
+            identity: Identity::Strict,
             sash_drag: None,
             optree_mode: OpTreeMode::Tree,
             optree_rows: Arc::new(Vec::new()),
@@ -515,6 +526,7 @@ impl Workspace {
                     file,
                     start: lo,
                     end: hi,
+                    identity: ws.identity,
                 }))
             });
             let Ok(Some(rx)) = rx else { return };
@@ -820,6 +832,20 @@ impl Workspace {
 
     fn on_root_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.scrollbar_drag.take().is_some() | self.sash_drag.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn cycle_identity(&mut self, _: &CycleIdentity, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_identity(self.identity.next(), cx);
+    }
+
+    /// Change how conditions are identified and ask for the table again.
+    pub(crate) fn set_identity(&mut self, identity: Identity, cx: &mut Context<Self>) {
+        if self.identity != identity {
+            self.identity = identity;
+            self.truth_fresh = true;
+            self.request_logic(cx);
             cx.notify();
         }
     }
@@ -1657,6 +1683,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_truth_dock))
             .on_action(cx.listener(Self::toggle_optree))
             .on_action(cx.listener(Self::toggle_console))
+            .on_action(cx.listener(Self::cycle_identity))
             .on_mouse_move(cx.listener(Self::on_root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
             .flex()

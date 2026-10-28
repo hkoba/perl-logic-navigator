@@ -132,6 +132,7 @@ fn guard_pl_end_to_end() {
             file: script.clone(),
             start: 9,
             end: 12,
+            identity: Identity::Strict,
         }))
         .unwrap(),
     );
@@ -160,6 +161,7 @@ fn guard_pl_end_to_end() {
             file: script.clone(),
             start: 23,
             end: 23,
+            identity: Identity::Strict,
         }))
         .unwrap(),
     );
@@ -171,6 +173,7 @@ fn guard_pl_end_to_end() {
             file: script.clone(),
             start: 26,
             end: 27,
+            identity: Identity::Strict,
         }))
         .unwrap(),
     );

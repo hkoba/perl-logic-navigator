@@ -7,13 +7,13 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui::{KeyBinding, Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px};
-use logicnav_protocol::SubRef;
+use logicnav_protocol::{Identity, SubRef};
 
 use crate::theme::Theme;
 use crate::session::RunState;
 use crate::truth_table::{ColState, RowArea};
 use crate::workspace::{
-    ClearSelection, Dock, FocusEval, NavRow, OpTreeMode, RunOrContinue, StepLine, StepOver,
+    ClearSelection, CycleIdentity, Dock, FocusEval, NavRow, OpTreeMode, RunOrContinue, StepLine, StepOver,
     ToggleBreakpoint, ToggleOpTree, ToggleOpTreeMode, ToggleTruthDock, Workspace,
 };
 
@@ -412,6 +412,24 @@ fn many_conds_table_shrinks(cx: &mut TestAppContext) {
     click(cx, "truth-row-0");
     cx.update(|_, cx| assert!(ws.read(cx).session.path_highlight.is_none(), "second click deselects"));
 
+    // with four columns hidden a row's outcome set lists many paths: the
+    // selected-row band is capped and scrolls instead of growing
+    cx.update(|_, cx| {
+        ws.update(cx, |w, cx| {
+            for c in 1..=4 {
+                w.truth_set_col(c, ColState::Hidden, cx);
+            }
+        })
+    });
+    click(cx, "truth-row-0");
+    cx.update(|_, cx| {
+        let w = ws.read(cx);
+        assert!(w.truth_selected.is_some());
+        let max = w.truth_sel_scroll.max_offset();
+        assert!(max.height > px(0.), "the band overflows and scrolls: {max:?}");
+    });
+    click(cx, "truth-row-0");
+
     // dock to the right: the table is still there
     cx.simulate_keystrokes("ctrl-shift-t");
     cx.update(|_, cx| assert_eq!(ws.read(cx).truth_dock, Dock::Right));
@@ -420,4 +438,61 @@ fn many_conds_table_shrinks(cx: &mut TestAppContext) {
 
     cx.simulate_keystrokes("escape");
     cx.update(|_, cx| assert!(ws.read(cx).truth.is_none()));
+}
+
+/// `defined($x = a()) and $x >= 3` / `elsif (defined($x = b()) and $x < 3)`:
+/// four conditions strictly, three by expression, two by variable.
+#[gpui::test]
+fn identity_modes_merge_columns(cx: &mut TestAppContext) {
+    // SAFETY: single-threaded test setup before the worker is spawned
+    unsafe { std::env::set_var("LOGICNAV_WORKER", worker_binary()) };
+    let script = workspace_root().join("examples/perl/assign_conds.pl").to_string_lossy().into_owned();
+
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        Theme::install(cx);
+        cx.bind_keys([KeyBinding::new("ctrl-i", CycleIdentity, Some("Workspace"))]);
+    });
+    let (ws, cx) = cx.add_window_view(|_, cx| Workspace::new(vec![script.clone()], cx));
+    cx.update(|window, cx| {
+        let h = ws.read(cx).focus_handle_for_test();
+        window.focus(&h);
+    });
+    wait_until(cx, "the program to load", |cx| {
+        cx.update(|_, cx| {
+            let s = &ws.read(cx).session;
+            s.current_source().is_some() && !s.subs.is_empty() && s.ir.is_some()
+        })
+    });
+
+    // select the if / elsif and the final return (lines 7-12)
+    let x = px(NAV_W + 160.);
+    cx.simulate_mouse_down(point(x, source_line_y(7)), MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(point(x, source_line_y(7)), MouseButton::Left, Modifiers::default());
+    let shift = Modifiers { shift: true, ..Default::default() };
+    cx.simulate_mouse_down(point(x, source_line_y(12)), MouseButton::Left, shift);
+    cx.simulate_mouse_up(point(x, source_line_y(12)), MouseButton::Left, shift);
+    cx.executor().advance_clock(Duration::from_millis(300));
+    wait_until(cx, "the truth table", |cx| cx.update(|_, cx| ws.read(cx).session.logic.is_some()));
+    let ws2 = ws.clone();
+    let conds = move |cx: &mut VisualTestContext| -> Vec<String> {
+        cx.update(|_, cx| ws2.read(cx).truth.as_ref().map(|t| t.spec().conds.clone()).unwrap_or_default())
+    };
+    assert_eq!(
+        conds(cx),
+        ["defined($x = source_a())", "$x >= 3", "defined($x = source_b())", "$x < 3"]
+    );
+    assert!(cx.debug_bounds("truth-identity").is_some(), "the identity chip is laid out");
+
+    let cycle = |cx: &mut VisualTestContext, expect: &[&str]| {
+        cx.simulate_keystrokes("ctrl-i");
+        cx.executor().advance_clock(Duration::from_millis(300));
+        let want: Vec<String> = expect.iter().map(|s| s.to_string()).collect();
+        wait_until(cx, "the table to be rebuilt", |cx| conds(cx) == want);
+    };
+    cycle(cx, &["defined($x = source_a())", "$x >= 3", "defined($x = source_b())"]);
+    cx.update(|_, cx| assert_eq!(ws.read(cx).identity, Identity::Expr));
+    cycle(cx, &["defined($x)", "$x >= 3"]);
+    cycle(cx, &["defined($x = source_a())", "$x >= 3", "defined($x = source_b())", "$x < 3"]);
+    cx.update(|_, cx| assert_eq!(ws.read(cx).identity, Identity::Strict));
 }

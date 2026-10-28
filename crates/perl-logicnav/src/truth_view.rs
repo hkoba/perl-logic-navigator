@@ -13,7 +13,7 @@ use gpui::{
     MouseMoveEvent, ObjectFit, Pixels, RenderImage, ScrollStrategy, SharedString, Window,
     anchored, canvas, deferred, div, img, point, prelude::*, px, uniform_list,
 };
-use logicnav_protocol::LogicRangeResult;
+use logicnav_protocol::{Identity, LogicRangeResult};
 
 use crate::session::PathHighlight;
 use crate::theme::Theme;
@@ -204,6 +204,15 @@ impl Render for CondTip {
     }
 }
 
+/// The identity mode as shown on its chip.
+fn identity_label(i: Identity) -> &'static str {
+    match i {
+        Identity::Strict => "strict",
+        Identity::Expr => "by expression",
+        Identity::Var => "by variable",
+    }
+}
+
 fn col_text(cond: &str) -> String {
     let n = cond.chars().count();
     if n <= MAX_COL_CHARS {
@@ -223,10 +232,13 @@ impl Workspace {
     /// A new analysis result: rebuild the table, keeping the column state
     /// for conditions with the same text; drop the row selection.
     pub(crate) fn set_logic(&mut self, r: Result<LogicRangeResult, String>) {
+        let fresh = std::mem::take(&mut self.truth_fresh);
         self.truth = match &r {
             Ok(res) => Some(match self.truth.take() {
-                Some(old) => TruthTable::rebuild_keeping(&old, res.range.logic.clone()),
-                None => TruthTable::new(res.range.logic.clone()),
+                // after an identity change the columns are different
+                // conditions: start from the spec's order and states
+                Some(old) if !fresh => TruthTable::rebuild_keeping(&old, res.range.logic.clone()),
+                _ => TruthTable::new(res.range.logic.clone()),
             }),
             Err(_) => None,
         };
@@ -307,6 +319,7 @@ impl Workspace {
         };
         let h = t.highlight(r);
         self.truth_selected = Some(h.inputs.clone());
+        self.truth_sel_scroll.set_offset(point(px(0.), px(0.)));
         self.session.path_highlight = Some(PathHighlight {
             cond_lines: h.cond_lines.iter().copied().collect(),
             stmt_lines: h.stmt_lines.iter().copied().collect(),
@@ -463,6 +476,34 @@ impl Workspace {
             .whitespace_nowrap()
             .child(title)
             .child(div().text_color(fg).child(count_label))
+            .overflow_hidden();
+
+        // ---- controls: on their own line, wrapping, so that a narrow
+        // panel never hides them
+        let controls = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x_2()
+            .gap_y_1()
+            .px_2()
+            .pb_1()
+            .text_size(px(11.))
+            .text_color(muted)
+            .child(
+                div()
+                    .id("truth-identity")
+                    .debug_selector(|| "truth-identity".into())
+                    .px_1()
+                    .rounded_sm()
+                    .bg(chip_bg)
+                    .text_color(fg)
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .hover(|d| d.text_color(accent))
+                    .on_click(cx.listener(|ws, _, _, cx| ws.set_identity(ws.identity.next(), cx)))
+                    .child(format!("conds: {} (ctrl-i)", identity_label(self.identity))),
+            )
             .when(shrunk, |d| {
                 d.child(
                     div()
@@ -472,14 +513,13 @@ impl Workspace {
                         .bg(chip_bg)
                         .text_color(fg)
                         .cursor_pointer()
+                        .whitespace_nowrap()
                         .hover(|d| d.text_color(accent))
                         .on_click(cx.listener(|ws, _, _, cx| ws.truth_show_all(cx)))
                         .child("show all columns"),
                 )
             })
-            .child(div().flex_1())
-            .child("click a column or chip: all → T only → F only → hidden")
-            .overflow_hidden();
+            .child(div().whitespace_nowrap().child("click a column or chip: all → T only → F only → hidden"));
 
         // ---- fixed / hidden bands
         let chip = |id: (&'static str, usize), text: String, color: gpui::Hsla| {
@@ -803,18 +843,14 @@ impl Workspace {
                 })),
         };
 
-        // ---- the selected row's outcomes and side effects
+        // ---- the selected row's outcomes and side effects: up to 45% of
+        // the panel, scrolling both ways beyond that
         let selected_band = (!selected_lines.is_empty()).then(|| {
-            div()
-                .flex()
-                .flex_col()
-                .flex_shrink_0()
-                .max_h(px(4. * ROW_H + 22.))
-                .px_2()
-                .border_t_1()
-                .border_color(border)
-                .text_size(px(11.))
-                .child(div().text_color(muted).child("selected row:"))
+            let lines = div()
+                .id("truth-sel-lines")
+                .size_full()
+                .overflow_scroll()
+                .track_scroll(&self.truth_sel_scroll)
                 .children(
                     selected_lines
                         .into_iter()
@@ -836,21 +872,35 @@ impl Workspace {
                                 None => base,
                             }
                         }),
-                )
+                );
+            // shrinks before the rows do, but never below one line; the
+            // rows keep at least three (the sash makes room for more)
+            div()
+                .flex()
+                .flex_col()
+                .min_h(px(ROW_H + 22.))
+                .max_h(gpui::relative(0.45))
+                .px_2()
+                .border_t_1()
+                .border_color(border)
+                .text_size(px(11.))
+                .child(div().flex_shrink_0().text_color(muted).child("selected row:"))
+                .child(self.with_scrollbar(lines, self.truth_sel_scroll.clone(), window, cx))
         });
 
         panel
             .child(title_row)
+            .child(controls)
             .children(fixed_band)
             .children(hidden_band)
-            .child(div().px_2().overflow_hidden().child(header))
+            .child(div().px_2().flex_shrink_0().overflow_hidden().child(header))
             .child(
                 div()
                     .px_2()
                     .flex()
                     .flex_col()
                     .flex_1()
-                    .min_h_0()
+                    .min_h(px(3. * ROW_H))
                     .overflow_hidden()
                     .child(body),
             )

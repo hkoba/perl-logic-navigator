@@ -588,7 +588,8 @@ impl Session {
         };
         let captured = self.capture(&target)?;
         self.index.register_anons(&target, &captured);
-        let range = logic::analyze_logic_range(&captured.ir, lo..=hi).map_err(|e| e.to_string())?;
+        let opts = logic::LogicOpts { identity: p.identity, ..Default::default() };
+        let range = logic::analyze_logic_range_with(&captured.ir, lo..=hi, &opts).map_err(|e| e.to_string())?;
         Ok(LogicRangeResult {
             target,
             target_name,

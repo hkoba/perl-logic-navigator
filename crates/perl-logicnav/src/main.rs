@@ -24,7 +24,7 @@ use gpui::{
 use theme::Theme;
 use workspace::{
     ClearSelection, FocusEval, FocusNavFilter, Quit, RunOrContinue, StepLine, StepOver,
-    ToggleBreakpoint, ToggleConsole, ToggleOpTree, ToggleOpTreeMode, ToggleTruthDock, Workspace,
+    CycleIdentity, ToggleBreakpoint, ToggleConsole, ToggleOpTree, ToggleOpTreeMode, ToggleTruthDock, Workspace,
 };
 
 fn main() {
@@ -56,6 +56,7 @@ fn main() {
             KeyBinding::new("ctrl-shift-t", ToggleTruthDock, Some("Workspace")),
             KeyBinding::new("ctrl-o", ToggleOpTree, Some("Workspace")),
             KeyBinding::new("ctrl-p", ToggleConsole, Some("Workspace")),
+            KeyBinding::new("ctrl-i", CycleIdentity, Some("Workspace")),
             KeyBinding::new("ctrl-q", Quit, None),
         ]);
         cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
