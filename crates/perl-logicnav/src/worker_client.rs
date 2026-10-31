@@ -55,12 +55,19 @@ pub fn worker_path() -> PathBuf {
 }
 
 impl WorkerClient {
-    pub fn spawn(perl_args: &[String], tx: mpsc::UnboundedSender<WorkerMsg>) -> anyhow::Result<WorkerClient> {
+    /// Start the worker on `perl_args`, with `env` added to its (and so
+    /// perl's) environment.
+    pub fn spawn(
+        perl_args: &[String],
+        env: &[(String, String)],
+        tx: mpsc::UnboundedSender<WorkerMsg>,
+    ) -> anyhow::Result<WorkerClient> {
         let (ours, theirs) = UnixStream::pair()?;
         let theirs_fd = theirs.into_raw_fd();
         let path = worker_path();
         let mut cmd = Command::new(&path);
         cmd.arg("--ctl-fd").arg("3").arg("--").args(perl_args);
+        cmd.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         cmd.stdin(Stdio::inherit())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

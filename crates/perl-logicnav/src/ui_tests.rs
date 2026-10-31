@@ -496,3 +496,31 @@ fn identity_modes_merge_columns(cx: &mut TestAppContext) {
     cycle(cx, &["defined($x = source_a())", "$x >= 3", "defined($x = source_b())", "$x < 3"]);
     cx.update(|_, cx| assert_eq!(ws.read(cx).identity, Identity::Strict));
 }
+
+/// `--env NAME=VALUE` reaches perl's %ENV through the worker.
+#[gpui::test]
+fn env_option_reaches_perl(cx: &mut TestAppContext) {
+    // SAFETY: single-threaded test setup before the worker is spawned
+    unsafe { std::env::set_var("LOGICNAV_WORKER", worker_binary()) };
+    let script = workspace_root().join("examples/perl/print_env.pl").to_string_lossy().into_owned();
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        Theme::install(cx);
+        cx.bind_keys([KeyBinding::new("f5", RunOrContinue, Some("Workspace"))]);
+    });
+    let env = vec![("LOGICNAV_GREETING".to_string(), "hi there".to_string())];
+    let (ws, cx) = cx.add_window_view(|_, cx| Workspace::with_env(vec![script], env, cx));
+    cx.update(|window, cx| {
+        let h = ws.read(cx).focus_handle_for_test();
+        window.focus(&h);
+    });
+    wait_until(cx, "the program to load", |cx| {
+        cx.update(|_, cx| ws.read(cx).session.run_state == RunState::Loaded)
+    });
+    cx.simulate_keystrokes("f5");
+    wait_until(cx, "the exit", |cx| cx.update(|_, cx| matches!(ws.read(cx).session.run_state, RunState::Exited(_))));
+    cx.update(|_, cx| {
+        let s = &ws.read(cx).session;
+        assert!(s.console.iter().any(|(_, l)| l.as_ref() == "greeting=hi there"), "{:?}", s.console);
+    });
+}

@@ -125,9 +125,14 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new(perl_args: Vec<String>, cx: &mut Context<Self>) -> Workspace {
+        Workspace::with_env(perl_args, Vec::new(), cx)
+    }
+
+    /// `env` is added to the environment perl runs in (`--env K=V`).
+    pub fn with_env(perl_args: Vec<String>, env: Vec<(String, String)>, cx: &mut Context<Self>) -> Workspace {
         let (tx, rx) = mpsc::unbounded::<WorkerMsg>();
         let mut session = Session::new(perl_args.clone());
-        match WorkerClient::spawn(&perl_args, tx) {
+        match WorkerClient::spawn(&perl_args, &env, tx) {
             Ok(w) => session.worker = Some(w),
             Err(e) => {
                 session.status = format!("cannot start worker: {e}");
