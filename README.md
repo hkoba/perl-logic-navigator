@@ -32,7 +32,8 @@ panel); the GUI talks to the worker over a control socket.
 
 | key / mouse | action |
 |---|---|
-| click a file or sub in the left panel | show it in the source view |
+| click a file or sub in the left panel | show it in the source view; a file other than the program lists its subs only while unfolded (click folds / unfolds) |
+| `tab: N` chip in the source title, or `ctrl-shift-i` | tab width 4 → 2 → 8 |
 | `ctrl-f`, type | filter the left panel by file name / sub name (`escape` clears, then leaves) |
 | `libs (N)` at the top of the left panel | also list files from perl's library directories (`%Config`: privlib, archlib, site, vendor); hidden by default |
 | click / shift-click / drag source lines | select a range |
@@ -52,6 +53,7 @@ panel); the GUI talks to the worker over a control socket.
 | `ctrl`-click a column header | show the condition's line in the source |
 | hover a column header | the full condition text and its line |
 | click a row | colour its outcome, condition and statement lines in the source; the lines are listed under the table |
+| `cells:` chip | the cells spell the condition / `¬`condition (the default when the headers fit) or `T` / `F` |
 | `conds:` chip, or `ctrl-i` | how conditions are identified: `strict` (the same value: a reassignment keeps tests apart, `defined($x = f())` ≡ a later `defined($x)`), `by expression` (reassignments ignored; an assignment is the expression as written), `by variable` (an assignment stands for its variable) |
 | `escape` | deselect the row |
 | `ctrl-w` | close the window |
@@ -72,7 +74,8 @@ own): drag the thumb or click the track to jump.
 A stop highlights the line, selects its op in the OpTree and switches the
 source / OpTree to the sub it is in (anonymous and string-eval'd subs
 included: their source comes from the interpreter). The toolbar shows the
-innermost frame. Subs defined while running (string evals) appear in the
+innermost frame, and the stack appears above the navigator: the stop
+first, then each caller at its call site; click a frame to show it. Subs defined while running (string evals) appear in the
 navigator as they come. While the program runs freely the worker is inside
 `perl_run` and answers requests only at the next stop or at exit; the
 program cannot be run twice in one worker.

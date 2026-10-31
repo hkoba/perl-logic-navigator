@@ -346,6 +346,26 @@ fn breakpoint_stop_eval_and_step(cx: &mut TestAppContext) {
             !s.stack.is_empty() && s.ir.as_ref().is_some_and(|ir| ir.sub_ref == SubRef::Named { name: "main::classify".into() })
         })
     });
+    // the stack view: the stop, then the caller; clicking a frame shows it
+    assert!(cx.debug_bounds("stack-0").is_some(), "the stop frame is listed");
+    let caller = cx.debug_bounds("stack-1").expect("the caller is listed");
+    cx.simulate_click(caller.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let s = &ws.read(cx).session;
+        assert_eq!(s.current_sub, Some(SubRef::Main), "the caller is the main program");
+        assert_eq!(s.current_file.as_deref(), Some(script.as_str()));
+        assert_eq!(s.stack[1].line, 26, "the call site: {:?}", s.stack);
+    });
+    let stop = cx.debug_bounds("stack-0").expect("stop frame");
+    cx.simulate_click(stop.center(), Modifiers::default());
+    cx.run_until_parked();
+    wait_until(cx, "the sub's IR again", |cx| {
+        cx.update(|_, cx| {
+            let s = &ws.read(cx).session;
+            s.ir.as_ref().is_some_and(|ir| ir.sub_ref == SubRef::Named { name: "main::classify".into() })
+        })
+    });
     cx.update(|_, cx| {
         let s = &ws.read(cx).session;
         let st = s.stopped.as_ref().expect("stopped params");

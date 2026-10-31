@@ -75,6 +75,8 @@ pub struct Workspace {
     scrollbar_drag: Option<ScrollbarDrag>,
     source_scroll: UniformListScrollHandle,
     nav_scroll: UniformListScrollHandle,
+    /// The stack trace above the navigator, while stopped.
+    stack_scroll: ScrollHandle,
     optree_scroll: UniformListScrollHandle,
     console_scroll: ScrollHandle,
     /// The truth-table windows opened from this one (closed ones are
@@ -124,6 +126,7 @@ impl Workspace {
             scrollbar_drag: None,
             source_scroll: UniformListScrollHandle::new(),
             nav_scroll: UniformListScrollHandle::new(),
+            stack_scroll: ScrollHandle::new(),
             optree_scroll: UniformListScrollHandle::new(),
             console_scroll: ScrollHandle::new(),
             truth_windows: Vec::new(),
@@ -1138,6 +1141,81 @@ impl Workspace {
         rows
     }
 
+    /// Show frame `i` of the stack: its sub and the line it is at (the
+    /// call site, for outer frames).
+    pub(crate) fn show_frame(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(f) = self.session.stack.get(i).cloned() else { return };
+        if let Some(r) = f.sub_ref.clone().or_else(|| (f.depth == 0).then_some(SubRef::Main)) {
+            if self.session.current_sub.as_ref() != Some(&r) {
+                self.select_sub(r, cx);
+            }
+        }
+        self.open_file(f.file.clone(), Some(f.line), cx);
+        cx.notify();
+    }
+
+    /// The stack trace, above the navigator while the program is stopped:
+    /// the stop itself first, then each caller at its call site.
+    fn render_stack(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
+        if self.session.stopped.is_none() || self.session.stack.is_empty() {
+            return None;
+        }
+        let t = Theme::get(cx);
+        let (fg, muted, accent, selection_bg, border) = (t.fg, t.muted_fg, t.accent, t.selection_bg, t.border);
+        let current_file = self.session.current_file.clone();
+        let current_sub = self.session.current_sub.clone();
+        let rows: Vec<gpui::Stateful<Div>> = self
+            .session
+            .stack
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let here = current_file.as_deref() == Some(f.file.as_str())
+                    && (f.sub_ref.as_ref() == current_sub.as_ref()
+                        || (f.sub_ref.is_none() && current_sub == Some(SubRef::Main)));
+                let label = if i == 0 {
+                    format!("▶ {}  {}:{}", f.name, short_path(&f.file), f.line)
+                } else {
+                    format!("caller({i}) {}  {}:{}", f.name, short_path(&f.file), f.line)
+                };
+                div()
+                    .id(("stack", i))
+                    .debug_selector(move || format!("stack-{i}"))
+                    .w_full()
+                    .px_2()
+                    .pl(px(8.))
+                    .h(px(22.))
+                    .flex()
+                    .items_center()
+                    .whitespace_nowrap()
+                    .text_color(if i == 0 { accent } else { fg })
+                    .when(here, |d| d.bg(selection_bg))
+                    .hover(|d| d.bg(gpui::hsla(0., 0., 1., 0.06)))
+                    .cursor_pointer()
+                    .child(label)
+                    .on_click(cx.listener(move |ws, _, _, cx| ws.show_frame(i, cx)))
+            })
+            .collect();
+        let list = div()
+            .id("stack-list")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.stack_scroll)
+            .children(rows);
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .max_h(px(6. * 22. + 22.))
+                .border_b_1()
+                .border_color(border)
+                .text_size(px(12.))
+                .child(panel_title("Stack", muted))
+                .child(self.with_scrollbar(list, self.stack_scroll.clone(), window, cx)),
+        )
+    }
+
     fn render_navigator(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::get(cx);
         let (panel_bg, fg, muted, accent, selection_bg, border, mono) =
@@ -1213,6 +1291,7 @@ impl Workspace {
             .bg(panel_bg)
             .border_r_1()
             .border_color(border)
+            .children(self.render_stack(window, cx))
             .child(header)
             .child(filter_line)
             .child(self.with_scrollbar(
