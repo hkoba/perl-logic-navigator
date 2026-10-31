@@ -13,17 +13,17 @@ use gpui::{
     WindowOptions, actions, anchored, deferred, div, prelude::*, px, size, uniform_list,
 };
 use logicnav_protocol::{
-    BreakpointParams, BreakpointResult, Call, CallSubResult, ClearBreakpointParams,
-    EvalStringParams, EventKind, FileInfo, HelloParams, IrResult, LoadParams, LoadResult,
-    Identity, PROTOCOL_VERSION, SourceParams, SourceResult,
+    BreakpointParams, BreakpointResult, Call, ClearBreakpointParams, EvalResult,
+    EvalStringParams, EventKind, ExpandResult, ExpandValueParams, FileInfo, HelloParams, IrResult, LoadParams,
+    LoadResult, Identity, PROTOCOL_VERSION, ReleaseValuesParams, SourceParams, SourceResult,
     StackFrame, StoppedParams, SubInfo, SubIrParams, SubRef, SubsParams,
 };
 
 use crate::scrollbar::{self, DragHost, ScrollbarDrag};
-use crate::session::{PathHighlight, Breakpoint, RunState, Session, SourceText};
+use crate::session::{PathHighlight, Breakpoint, NodeState, RunState, Session, SourceText, ValueNode};
 use crate::theme::Theme;
 use crate::truth_view::TruthWindow;
-use crate::util::{self, OpRow};
+use crate::util::{self, ConsoleRow, OpRow, RowClick, RowKind};
 use crate::worker_client::{self, Stream, WorkerClient, WorkerMsg};
 
 actions!(
@@ -105,7 +105,14 @@ pub struct Workspace {
     /// The stack trace above the navigator, while stopped.
     stack_scroll: ScrollHandle,
     optree_scroll: UniformListScrollHandle,
-    console_scroll: ScrollHandle,
+    console_scroll: UniformListScrollHandle,
+    /// The console's rows, rebuilt when `session.console_gen` moves.
+    console_rows: Arc<Vec<ConsoleRow>>,
+    console_rows_gen: Option<u64>,
+    /// Height of the console panel; its title row is a sash.
+    pub(crate) console_h: Pixels,
+    /// A sash drag in progress: the mouse's y and the height at its start.
+    console_sash: Option<(Pixels, Pixels)>,
     /// The truth-table windows opened from this one (closed ones are
     /// pruned when the list is next used).
     pub(crate) truth_windows: Vec<WindowHandle<TruthWindow>>,
@@ -163,7 +170,11 @@ impl Workspace {
             nav_scroll: UniformListScrollHandle::new(),
             stack_scroll: ScrollHandle::new(),
             optree_scroll: UniformListScrollHandle::new(),
-            console_scroll: ScrollHandle::new(),
+            console_scroll: UniformListScrollHandle::new(),
+            console_rows: Arc::new(Vec::new()),
+            console_rows_gen: None,
+            console_h: px(160.),
+            console_sash: None,
             truth_windows: Vec::new(),
             highlight_owner: None,
             context_menu: None,
@@ -205,8 +216,7 @@ impl Workspace {
                 }
             }
             WorkerMsg::Event(EventKind::Log { level, text }) => {
-                self.session
-                    .push_console(Stream::Stderr, format!("[worker {level:?}] {text}"));
+                self.console_push(Stream::Stderr, format!("[worker {level:?}] {text}"));
             }
             WorkerMsg::Event(EventKind::Exited { code }) => {
                 self.session.run_state = RunState::Exited(code);
@@ -217,18 +227,17 @@ impl Workspace {
             WorkerMsg::Event(EventKind::NewSubs { added, removed }) => {
                 let names: Vec<String> = added.iter().map(|s| format!("{}::{}", s.package, s.name)).collect();
                 if !names.is_empty() {
-                    self.session.push_console(Stream::Stderr, format!("[new subs] {}", names.join(" ")));
+                    self.console_push(Stream::Stderr, format!("[new subs] {}", names.join(" ")));
                 }
                 if !removed.is_empty() {
-                    self.session.push_console(Stream::Stderr, format!("[subs gone] {}", removed.len()));
+                    self.console_push(Stream::Stderr, format!("[subs gone] {}", removed.len()));
                 }
                 self.refresh_subs(cx);
                 self.refresh_files(cx);
             }
             WorkerMsg::Event(EventKind::Stopped(s)) => self.on_stopped(s, cx),
             WorkerMsg::Output(stream, text) => {
-                self.session.push_console(stream, text);
-                self.console_scroll.scroll_to_bottom();
+                self.console_push(stream, text);
             }
             WorkerMsg::Gone(detail) => {
                 if let Some(w) = &self.session.worker {
@@ -932,12 +941,174 @@ impl Workspace {
         scrollbar::with_scrollbar(self, inner, handle, window, cx)
     }
 
-    fn on_root_mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_root_mouse_move(&mut self, e: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         scrollbar::drag_move(self, e, cx);
+        if let Some((y0, h0)) = self.console_sash {
+            if e.pressed_button != Some(MouseButton::Left) {
+                self.console_sash = None;
+                return;
+            }
+            let max = window.viewport_size().height * 0.5;
+            let mut h = h0 + (y0 - e.position.y);
+            if h < px(60.) {
+                h = px(60.);
+            }
+            if h > max {
+                h = max;
+            }
+            if h != self.console_h {
+                self.console_h = h;
+                cx.notify();
+            }
+        }
     }
 
     fn on_root_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         scrollbar::drag_up(self, cx);
+        self.console_sash = None;
+    }
+
+    // ------------------------------------------------------------ console
+
+    /// Append a console line, releasing the values of the lines it pushed
+    /// out, and keep the end in view.
+    fn console_push(&mut self, stream: Stream, text: String) {
+        let dropped = self.session.push_console(stream, text);
+        self.release_values(dropped);
+        self.console_follow();
+    }
+
+    fn release_values(&mut self, handles: Vec<u64>) {
+        if !handles.is_empty() {
+            // fire and forget: the answer is null
+            drop(self.call(Call::ReleaseValues(ReleaseValuesParams { handles })));
+        }
+    }
+
+    /// Scroll the console to its last row (at the next layout).
+    fn console_follow(&mut self) {
+        let n = util::console_rows(&self.session.console).len();
+        if n > 0 {
+            self.console_scroll.scroll_to_item(n - 1, ScrollStrategy::Bottom);
+        }
+    }
+
+    /// Scroll console row `ix` into view.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn console_reveal_row(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.console_scroll.scroll_to_item(ix, ScrollStrategy::Center);
+        cx.notify();
+    }
+
+    /// A click on console row `ix`: expand / collapse a value, or fetch
+    /// the next page of one.
+    pub(crate) fn click_console_row(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(row) = self.console_rows.get(ix).cloned() else { return };
+        match row.kind {
+            RowKind::Text => {}
+            RowKind::Value { path, click: Some(RowClick::Expand), .. } => {
+                let Some(node) = self.session.node_mut(row.entry, &path) else { return };
+                let Some(handle) = node.handle() else { return };
+                let fetch = if let NodeState::Expanded { shown, .. } = &mut node.state {
+                    // folded earlier: its elements are still here
+                    *shown = true;
+                    false
+                } else {
+                    node.state = NodeState::Loading;
+                    true
+                };
+                self.session.console_gen += 1;
+                if fetch {
+                    self.expand_node(row.entry, path, handle, 0, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            RowKind::Value { path, click: Some(RowClick::Collapse), .. } => {
+                if let Some(node) = self.session.node_mut(row.entry, &path) {
+                    if let NodeState::Expanded { shown, .. } = &mut node.state {
+                        *shown = false;
+                    }
+                }
+                self.session.console_gen += 1;
+                cx.notify();
+            }
+            RowKind::Value { click: None, .. } => {}
+            RowKind::More { path, handle, offset, .. } => {
+                if let Some(node) = self.session.node_mut(row.entry, &path) {
+                    if let NodeState::Expanded { loading_more, .. } = &mut node.state {
+                        if *loading_more {
+                            return;
+                        }
+                        *loading_more = true;
+                    }
+                }
+                self.session.console_gen += 1;
+                self.expand_node(row.entry, path, handle, offset, cx);
+            }
+        }
+    }
+
+    /// Fetch a page of the elements of the value at `path` of console
+    /// entry `id`.
+    fn expand_node(&mut self, id: u64, path: Vec<usize>, handle: u64, offset: usize, cx: &mut Context<Self>) {
+        const PAGE: usize = 100;
+        if matches!(self.session.run_state, RunState::Running) {
+            self.session.status = "the program is running; the value is listed at the next stop".into();
+        }
+        cx.notify();
+        let Some(rx) = self.call(Call::ExpandValue(ExpandValueParams { handle, offset, limit: PAGE })) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let r: Result<ExpandResult, String> = worker_client::typed(rx).await;
+            this.update(cx, |ws, cx| {
+                let new_handles: Vec<u64> = match &r {
+                    Ok(r) => r.entries.iter().filter_map(|e| match e.value {
+                        logicnav_protocol::PerlValue::Ref { handle, .. } => Some(handle),
+                        _ => None,
+                    }).collect(),
+                    Err(_) => Vec::new(),
+                };
+                if let Some(node) = ws.session.node_mut(id, &path) {
+                    match r {
+                        Ok(r) => {
+                            let page: Vec<(String, ValueNode)> =
+                                r.entries.into_iter().map(|e| (e.key, ValueNode::new(e.value))).collect();
+                            match &mut node.state {
+                                NodeState::Expanded { entries, total, loading_more, .. } if offset > 0 => {
+                                    entries.extend(page);
+                                    *total = r.total;
+                                    *loading_more = false;
+                                }
+                                state => {
+                                    *state = NodeState::Expanded {
+                                        entries: page,
+                                        total: r.total,
+                                        loading_more: false,
+                                        shown: true,
+                                    };
+                                }
+                            }
+                        }
+                        Err(e) => match &mut node.state {
+                            NodeState::Expanded { loading_more, .. } => *loading_more = false,
+                            state => *state = NodeState::Failed(e),
+                        },
+                    }
+                    if let Some(entry) = ws.session.console_entry_mut(id) {
+                        entry.handles.extend(new_handles);
+                    }
+                } else {
+                    // the entry is gone: nothing holds these any more
+                    ws.release_values(new_handles);
+                }
+                ws.session.console_gen += 1;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn cycle_tab_width(&mut self, _: &CycleTabWidth, _: &mut Window, cx: &mut Context<Self>) {
@@ -966,22 +1137,24 @@ impl Workspace {
         if matches!(self.session.run_state, RunState::Running) {
             self.session.status = "the program is running; eval waits for the next stop".into();
         }
-        self.session.push_console(Stream::Stdout, format!("perl> {code}"));
-        self.console_scroll.scroll_to_bottom();
+        self.console_push(Stream::Stdout, format!("perl> {code}"));
         let Some(rx) = self.call(Call::EvalString(EvalStringParams { code })) else { return };
         cx.spawn(async move |this, cx| {
-            let r: Result<CallSubResult, String> = worker_client::typed(rx).await;
+            let r: Result<EvalResult, String> = worker_client::typed(rx).await;
             this.update(cx, |ws, cx| {
                 match r {
-                    Ok(CallSubResult { error: Some(e), .. }) => {
-                        ws.session.push_console(Stream::Stderr, format!("!! {}", e.trim_end()))
+                    Ok(EvalResult { error: Some(e), .. }) => {
+                        ws.console_push(Stream::Stderr, format!("!! {}", e.trim_end()))
                     }
-                    Ok(CallSubResult { values, .. }) => {
-                        ws.session.push_console(Stream::Stdout, format!("=> {}", values.join(", ")))
+                    Ok(EvalResult { values, .. }) => {
+                        let text = format!("=> {}", values.iter().map(|v| v.display()).collect::<Vec<_>>().join(", "));
+                        let nodes = values.into_iter().map(ValueNode::new).collect();
+                        let dropped = ws.session.push_entry(Stream::Stdout, text, nodes);
+                        ws.release_values(dropped);
+                        ws.console_follow();
                     }
-                    Err(e) => ws.session.push_console(Stream::Stderr, format!("!! {e}")),
+                    Err(e) => ws.console_push(Stream::Stderr, format!("!! {e}")),
                 }
-                ws.console_scroll.scroll_to_bottom();
                 cx.notify();
             })
             .ok();
@@ -1949,33 +2122,101 @@ impl Workspace {
 
     fn render_console(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::get(cx);
-        let (mono, fg, muted, border, bg) = (t.mono_font.clone(), t.fg, t.muted_fg, t.border, t.bg);
+        let (mono, fg, muted, accent, border, bg) = (t.mono_font.clone(), t.fg, t.muted_fg, t.accent, t.border, t.bg);
         let err_color = gpui::hsla(0.02, 0.7, 0.65, 1.);
-        let lines: Vec<_> = self.session.console.iter().rev().take(500).rev().cloned().collect();
+        if self.console_rows_gen != Some(self.session.console_gen) {
+            self.console_rows = Arc::new(util::console_rows(&self.session.console));
+            self.console_rows_gen = Some(self.session.console_gen);
+        }
+        let rows = self.console_rows.clone();
+        let count = rows.len();
+        let console_base = self.console_scroll.0.borrow().base_handle.clone();
+        // the title row is a sash: drag it to resize the panel
+        let title = div()
+            .id("console-sash")
+            .debug_selector(|| "console-sash".into())
+            .cursor(gpui::CursorStyle::ResizeRow)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, e: &MouseDownEvent, _, cx| {
+                    ws.console_sash = Some((e.position.y, ws.console_h));
+                    cx.notify();
+                }),
+            )
+            .child(panel_title("Program output", muted));
         div()
             .flex()
             .flex_col()
-            .h(px(110.))
+            .h(self.console_h)
+            .flex_shrink_0()
             .bg(bg)
             .border_t_1()
             .border_color(border)
-            .child(panel_title("Program output", muted))
+            .child(title)
             .child(self.with_scrollbar(
-                div()
-                    .id("console")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.console_scroll)
-                    .px_2()
-                    .font_family(mono)
-                    .text_size(px(12.))
-                    .children(lines.into_iter().map(|(stream, text)| {
-                        div()
-                            .whitespace_nowrap()
-                            .text_color(if stream == Stream::Stderr { err_color } else { fg })
-                            .child(text)
-                    })),
-                self.console_scroll.clone(),
+                uniform_list(
+                    "console",
+                    count,
+                    cx.processor(move |_ws, range: std::ops::Range<usize>, _window, cx| {
+                        let mut out = Vec::new();
+                        for ix in range {
+                            let r = &rows[ix];
+                            let base = if r.stream == Stream::Stderr { err_color } else { fg };
+                            let (clickable, selector, value_color, error) = match &r.kind {
+                                RowKind::Text => (false, None, base, None),
+                                RowKind::Value { path, is_ref, click, error } => (
+                                    click.is_some(),
+                                    Some(format!(
+                                        "value-{}-{}",
+                                        r.entry,
+                                        path.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(".")
+                                    )),
+                                    if *is_ref { accent } else { base },
+                                    error.clone(),
+                                ),
+                                RowKind::More { path, .. } => (
+                                    true,
+                                    Some(format!(
+                                        "more-{}-{}",
+                                        r.entry,
+                                        path.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(".")
+                                    )),
+                                    accent,
+                                    None,
+                                ),
+                            };
+                            let mut row = div()
+                                .id(ix)
+                                .h(px(18.))
+                                .w_full()
+                                .pl(px(8. + 14. * r.depth as f32))
+                                .flex()
+                                .items_center()
+                                .whitespace_nowrap()
+                                .when_some(selector, |d, s| d.debug_selector(move || s.clone()))
+                                .when(clickable, |d| {
+                                    d.cursor_pointer()
+                                        .hover(|d| d.bg(gpui::hsla(0., 0., 1., 0.06)))
+                                        .on_click(cx.listener(move |ws, _, _, cx| ws.click_console_row(ix, cx)))
+                                })
+                                .child(div().w(px(12.)).flex_shrink_0().text_color(accent).child(r.marker))
+                                .when(!r.key.is_empty(), |d| {
+                                    d.child(div().text_color(muted).child(r.key.clone()))
+                                })
+                                .child(div().text_color(value_color).child(r.text.clone()));
+                            if let Some(e) = error {
+                                row = row.child(div().ml_2().text_color(err_color).child(format!("!! {e}")));
+                            }
+                            out.push(row);
+                        }
+                        out
+                    }),
+                )
+                .track_scroll(self.console_scroll.clone())
+                .size_full()
+                .font_family(mono)
+                .text_size(px(12.)),
+                console_base,
                 window,
                 cx,
             ))

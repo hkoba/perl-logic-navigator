@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui::SharedString;
-use logicnav_protocol::{FileInfo, IrResult, StackFrame, StoppedParams, SubInfo, SubRef};
+use logicnav_protocol::{FileInfo, IrResult, PerlValue, StackFrame, StoppedParams, SubInfo, SubRef};
 
 use crate::worker_client::{Stream, WorkerClient};
 
@@ -55,6 +55,60 @@ pub struct PathHighlight {
     pub outcome_lines: HashSet<u32>,
 }
 
+/// A line of the console: program output, or an eval result whose
+/// references can be expanded in place.
+#[derive(Debug, Clone)]
+pub struct ConsoleEntry {
+    pub id: u64,
+    pub stream: Stream,
+    pub text: SharedString,
+    /// An eval's values; the entry shows one row per value when any of
+    /// them is a reference, else `text` alone.
+    pub values: Vec<ValueNode>,
+    /// Every handle the worker holds for this entry (the values and all
+    /// the elements fetched under them), released when the entry goes.
+    pub handles: Vec<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValueNode {
+    pub value: PerlValue,
+    pub state: NodeState,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum NodeState {
+    /// Not a container.
+    Leaf,
+    Collapsed,
+    /// The first page is on its way.
+    Loading,
+    Expanded {
+        entries: Vec<(String, ValueNode)>,
+        /// Elements in all (`entries` holds the pages fetched so far).
+        total: usize,
+        /// The next page is on its way.
+        loading_more: bool,
+        /// Folded again by a click (the elements are kept).
+        shown: bool,
+    },
+    Failed(String),
+}
+
+impl ValueNode {
+    pub fn new(value: PerlValue) -> ValueNode {
+        let state = if value.expandable() { NodeState::Collapsed } else { NodeState::Leaf };
+        ValueNode { value, state }
+    }
+
+    pub fn handle(&self) -> Option<u64> {
+        match &self.value {
+            PerlValue::Ref { handle, .. } => Some(*handle),
+            _ => None,
+        }
+    }
+}
+
 pub struct Session {
     /// perl's arguments (shown in the window title).
     #[allow(dead_code)]
@@ -75,7 +129,10 @@ pub struct Session {
     /// Lines of the row selected in a truth-table window.
     pub path_highlight: Option<PathHighlight>,
     pub selected_op: Option<u32>,
-    pub console: Vec<(Stream, SharedString)>,
+    pub console: Vec<ConsoleEntry>,
+    next_console_id: u64,
+    /// Bumped on every change to `console`, for the rows cache.
+    pub console_gen: u64,
     pub breakpoints: Vec<Breakpoint>,
     /// The current stop, while `run_state == Stopped`.
     pub stopped: Option<StoppedParams>,
@@ -107,6 +164,8 @@ impl Session {
             path_highlight: None,
             selected_op: None,
             console: Vec::new(),
+            next_console_id: 0,
+            console_gen: 0,
             breakpoints: Vec::new(),
             stopped: None,
             stack: Vec::new(),
@@ -147,10 +206,93 @@ impl Session {
         self.ir.as_ref()?.node_lines.get(id as usize).copied().flatten()
     }
 
-    pub fn push_console(&mut self, stream: Stream, text: String) {
-        self.console.push((stream, text.into()));
-        if self.console.len() > 5000 {
-            self.console.drain(..1000);
+    /// Append text, one entry per line (rows have a fixed height);
+    /// returns the handles of the entries dropped to make room (the
+    /// oldest 1000 past 5000 lines), for the worker to release.
+    pub fn push_console(&mut self, stream: Stream, text: String) -> Vec<u64> {
+        let mut dropped = Vec::new();
+        for line in text.trim_end_matches('\n').split('\n') {
+            dropped.extend(self.push_entry(stream, line.to_string(), Vec::new()));
         }
+        dropped
+    }
+
+    pub fn push_entry(&mut self, stream: Stream, text: String, values: Vec<ValueNode>) -> Vec<u64> {
+        self.next_console_id += 1;
+        let handles = values.iter().filter_map(ValueNode::handle).collect();
+        self.console.push(ConsoleEntry { id: self.next_console_id, stream, text: text.into(), values, handles });
+        self.console_gen += 1;
+        if self.console.len() > 5000 {
+            self.console.drain(..1000).flat_map(|e| e.handles).collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn console_entry_mut(&mut self, id: u64) -> Option<&mut ConsoleEntry> {
+        let ix = self.console.iter().rposition(|e| e.id == id)?;
+        self.console.get_mut(ix)
+    }
+
+    /// The node at `path` of entry `id`: the value index, then the
+    /// element index at each expanded level.
+    pub fn node_mut(&mut self, id: u64, path: &[usize]) -> Option<&mut ValueNode> {
+        let entry = self.console_entry_mut(id)?;
+        let (first, rest) = path.split_first()?;
+        let mut node = entry.values.get_mut(*first)?;
+        for &i in rest {
+            node = match &mut node.state {
+                NodeState::Expanded { entries, .. } => &mut entries.get_mut(i)?.1,
+                _ => return None,
+            };
+        }
+        Some(node)
+    }
+
+    /// Whether a console line reads exactly `text`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn console_has(&self, text: &str) -> bool {
+        self.console.iter().any(|e| e.text.as_ref() == text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn r(handle: u64) -> ValueNode {
+        ValueNode::new(PerlValue::Ref {
+            handle,
+            addr: handle,
+            reftype: "ARRAY".into(),
+            class: None,
+            len: Some(1),
+            preview: String::new(),
+            sub_ref: None,
+        })
+    }
+
+    #[test]
+    fn draining_old_entries_returns_their_handles() {
+        let mut s = Session::new(Vec::new());
+        for i in 1..=5000u64 {
+            assert!(s.push_entry(Stream::Stdout, "x".into(), vec![r(i)]).is_empty());
+        }
+        let dropped = s.push_entry(Stream::Stdout, "y".into(), Vec::new());
+        assert_eq!(dropped.len(), 1000);
+        assert_eq!((dropped[0], dropped[999]), (1, 1000));
+        assert_eq!(s.console.len(), 4001);
+        assert_eq!(s.console[0].id, 1001);
+        // handles fetched under a value belong to its entry too
+        let id = s.console[0].id;
+        s.node_mut(id, &[0]).unwrap().state = NodeState::Expanded {
+            entries: vec![("0".into(), r(77))],
+            total: 1,
+            loading_more: false,
+            shown: true,
+        };
+        assert!(s.node_mut(id, &[0, 0]).is_some());
+        assert!(s.node_mut(id, &[0, 1]).is_none());
+        assert!(s.node_mut(id, &[1]).is_none());
     }
 }

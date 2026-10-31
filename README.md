@@ -69,9 +69,21 @@ panel); the GUI talks to the worker over a control socket.
 | `F11` | step into the next statement (from `loaded`: start and stop at the first one) |
 | `F10` | step over: next statement at the same or a shallower sub depth |
 | `ctrl-e`, type, `enter` | `eval` a perl expression in the worker; the result goes to the console. At a stop the expression sees the stopped statement's lexicals, so `$y` or `classify(1, 0)` work there |
+| click a reference in a result (`▸`) | list its elements under it, a hundred at a time (`… N more` fetches the next); the elements are references too, so a structure can be followed down. Click again to fold. A reference to something already open above is marked `(cycle)` |
+| drag the `Program output` title | resize the console |
 
 Every panel has a scrollbar at its right edge (gpui draws none of its
 own): drag the thumb or click the track to jump.
+
+A result shows what the value is, not what it stringifies to: `42`, a
+bare string, `undef`, or `Foo=HASH(0x…) {a: 1, b: […]}` with one level of
+preview. The worker keeps every reference it has shown alive (one
+reference count, released when the console line is gone), so an object
+can be inspected after the frame that made it has returned, and its
+`DESTROY` waits that long. Nothing in the program runs for a
+description: overloaded stringification is not called, tied containers
+show as `tied ARRAY` and are not walked, a tied scalar as `tied SCALAR`.
+Hash keys are listed in byte order.
 
 A stop highlights the line, selects its op in the OpTree and switches the
 source / OpTree to the sub it is in (anonymous and string-eval'd subs

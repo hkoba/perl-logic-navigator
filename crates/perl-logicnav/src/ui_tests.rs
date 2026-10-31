@@ -10,7 +10,7 @@ use gpui::{Entity, KeyBinding, Modifiers, MouseButton, TestAppContext, VisualTes
 use logicnav_protocol::{Identity, SubRef};
 
 use crate::theme::Theme;
-use crate::session::RunState;
+use crate::session::{NodeState, RunState};
 use crate::truth_table::{ColState, RowArea};
 use crate::truth_view::TruthWindow;
 use crate::workspace::{
@@ -72,6 +72,34 @@ fn open_truth_window(
     let mut tcx = VisualTestContext::from_window(handle.into(), cx);
     wait_until(&mut tcx, "the truth table", |cx| cx.update(|_, cx| view.read(cx).logic.is_some()));
     (view, handle, tcx)
+}
+
+/// A selector built at run time (`debug_bounds` wants a `&'static str`).
+fn sel(s: String) -> &'static str {
+    Box::leak(s.into_boxed_str())
+}
+
+/// The console entry holding a reference that arrives after the first
+/// `before` entries.
+fn wait_for_ref_entry(cx: &mut VisualTestContext, ws: &Entity<Workspace>, before: usize) -> u64 {
+    let start = Instant::now();
+    loop {
+        cx.run_until_parked();
+        let (found, tail) = cx.update(|_, cx| {
+            let s = &ws.read(cx).session;
+            let c = &s.console;
+            (
+                c[before..].iter().any(|e| !e.handles.is_empty()),
+                (s.status.clone(), s.run_state, c.iter().map(|e| (e.text.to_string(), e.handles.clone())).collect::<Vec<_>>()),
+            )
+        });
+        if found {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(30), "timed out waiting for an eval result with a reference; console: {tail:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    cx.update(|_, cx| ws.read(cx).session.console.iter().rev().find(|e| !e.handles.is_empty()).unwrap().id)
 }
 
 const NAV_W: f32 = 280.;
@@ -392,7 +420,7 @@ fn breakpoint_stop_eval_and_step(cx: &mut TestAppContext) {
         assert_eq!(s.stack.len(), 2);
         assert_eq!(s.stack[1].name, "main");
         assert_eq!(s.selected_op.and_then(|id| s.op_line(id)), Some(10), "the stopped statement's op is selected");
-        assert!(s.console.iter().any(|(_, l)| l.as_ref() == "log: go"), "program output before the stop: {:?}", s.console);
+        assert!(s.console_has("log: go"), "program output before the stop: {:?}", s.console);
     });
 
     // eval `$y` in the stopped frame
@@ -400,10 +428,105 @@ fn breakpoint_stop_eval_and_step(cx: &mut TestAppContext) {
     cx.simulate_input("$y + 41");
     cx.update(|_, cx| assert_eq!(ws.read(cx).session.eval_input, "$y + 41"));
     cx.simulate_keystrokes("enter");
-    wait_until(cx, "the eval result", |cx| {
-        cx.update(|_, cx| ws.read(cx).session.console.iter().any(|(_, l)| l.as_ref() == "=> 42"))
-    });
+    wait_until(cx, "the eval result", |cx| cx.update(|_, cx| ws.read(cx).session.console_has("=> 42")));
     cx.update(|_, cx| assert_eq!(ws.read(cx).session.eval_input, ""));
+
+    // a reference: one row per value, expandable in place
+    let before = cx.update(|_, cx| ws.read(cx).session.console.len());
+    cx.simulate_input("{c => undef, a => [1, {b => 2}]}");
+    cx.simulate_keystrokes("enter");
+    let entry_id = wait_for_ref_entry(cx, &ws, before);
+    let top = cx.debug_bounds(sel(format!("value-{entry_id}-0"))).expect("the hash row");
+    cx.update(|_, cx| {
+        let e = ws.read(cx).session.console.iter().find(|e| e.id == entry_id).unwrap();
+        assert!(e.text.starts_with("=> HASH(0x"), "{}", e.text);
+        assert!(e.text.ends_with(") {a: […], c: undef}"), "{}", e.text);
+        assert_eq!(e.values[0].state, NodeState::Collapsed);
+        assert_eq!(e.handles.len(), 1);
+    });
+    cx.simulate_click(top.center(), Modifiers::default());
+    wait_until(cx, "the hash's elements", |cx| {
+        cx.update(|_, cx| {
+            let e = ws.read(cx).session.console.iter().find(|e| e.id == entry_id).unwrap();
+            matches!(&e.values[0].state, NodeState::Expanded { entries, .. } if entries.len() == 2)
+        })
+    });
+    cx.update(|_, cx| {
+        let e = ws.read(cx).session.console.iter().find(|e| e.id == entry_id).unwrap();
+        let NodeState::Expanded { entries, total, .. } = &e.values[0].state else { panic!() };
+        assert_eq!((*total, entries[0].0.as_str(), entries[1].0.as_str()), (2, "a", "c"));
+        assert_eq!(e.handles.len(), 2, "the array under `a` is held too");
+    });
+    // the nested array, then fold the hash: its rows go, its elements stay
+    let a_row = cx.debug_bounds(sel(format!("value-{entry_id}-0.0"))).expect("the `a` row");
+    cx.simulate_click(a_row.center(), Modifiers::default());
+    wait_until(cx, "the array's elements", |cx| {
+        cx.update(|_, cx| {
+            let e = ws.read(cx).session.console.iter().find(|e| e.id == entry_id).unwrap();
+            let NodeState::Expanded { entries, .. } = &e.values[0].state else { return false };
+            matches!(&entries[0].1.state, NodeState::Expanded { entries, .. } if entries.len() == 2)
+        })
+    });
+    assert!(cx.debug_bounds(sel(format!("value-{entry_id}-0.0.1"))).is_some(), "the inner hash row");
+    cx.simulate_click(top.center(), Modifiers::default());
+    cx.update(|_, cx| {
+        let e = ws.read(cx).session.console.iter().find(|e| e.id == entry_id).unwrap();
+        assert!(matches!(&e.values[0].state, NodeState::Expanded { shown: false, .. }));
+        let rows = crate::util::console_rows(&ws.read(cx).session.console);
+        assert!(!rows.iter().any(|r| r.key == "a: "), "folded: no element rows");
+    });
+
+    // a long array is paged: 100 at a time
+    let before = cx.update(|_, cx| ws.read(cx).session.console.len());
+    cx.simulate_keystrokes("ctrl-e"); // the clicks took the focus
+    cx.simulate_input("[1..250]");
+    cx.simulate_keystrokes("enter");
+    let big_id = wait_for_ref_entry(cx, &ws, before);
+    let row = cx.debug_bounds(sel(format!("value-{big_id}-0"))).expect("the array row");
+    cx.simulate_click(row.center(), Modifiers::default());
+    let expanded_len = |cx: &mut VisualTestContext, id: u64| {
+        cx.update(|_, cx| {
+            let e = ws.read(cx).session.console.iter().find(|e| e.id == id).unwrap();
+            match &e.values[0].state {
+                NodeState::Expanded { entries, loading_more: false, .. } => Some(entries.len()),
+                _ => None,
+            }
+        })
+    };
+    wait_until(cx, "the first page", |cx| expanded_len(cx, big_id) == Some(100));
+    // the row is past the panel's few visible rows: scroll to it
+    let reveal_more = |cx: &mut VisualTestContext| {
+        let ix = cx.update(|_, cx| {
+            let rows = crate::util::console_rows(&ws.read(cx).session.console);
+            rows.iter().position(|r| matches!(r.kind, crate::util::RowKind::More { .. })).expect("a more row")
+        });
+        cx.update(|_, cx| ws.update(cx, |w, cx| w.console_reveal_row(ix, cx)));
+        cx.run_until_parked();
+    };
+    reveal_more(cx);
+    let more = cx.debug_bounds(sel(format!("more-{big_id}-0"))).expect("the more row");
+    cx.simulate_click(more.center(), Modifiers::default());
+    wait_until(cx, "the second page", |cx| expanded_len(cx, big_id) == Some(200));
+    reveal_more(cx);
+    let more = cx.debug_bounds(sel(format!("more-{big_id}-0"))).expect("the more row again");
+    cx.simulate_click(more.center(), Modifiers::default());
+    wait_until(cx, "the last page", |cx| expanded_len(cx, big_id) == Some(250));
+    cx.update(|_, cx| {
+        let rows = crate::util::console_rows(&ws.read(cx).session.console);
+        assert!(!rows.iter().any(|r| matches!(r.kind, crate::util::RowKind::More { .. })), "all fetched");
+    });
+
+    // the console's title is a sash: dragging it up makes the panel taller
+    let sash = cx.debug_bounds("console-sash").expect("the sash");
+    let h0 = cx.update(|_, cx| ws.read(cx).console_h);
+    let p0 = sash.center();
+    cx.simulate_mouse_down(p0, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(point(p0.x, p0.y - px(50.)), MouseButton::Left, Modifiers::default());
+    cx.update(|_, cx| assert_eq!(ws.read(cx).console_h, h0 + px(50.)));
+    cx.simulate_mouse_up(point(p0.x, p0.y - px(50.)), MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(point(p0.x, p0.y - px(80.)), None, Modifiers::default());
+    cx.update(|_, cx| assert_eq!(ws.read(cx).console_h, h0 + px(50.), "released: no more resizing"));
+
     // escape leaves the input; F10 steps over note() to line 11
     cx.simulate_keystrokes("escape");
     cx.simulate_keystrokes("f10");
@@ -423,7 +546,7 @@ fn breakpoint_stop_eval_and_step(cx: &mut TestAppContext) {
         let s = &ws.read(cx).session;
         assert_eq!(s.run_state, RunState::Exited(0));
         assert!(s.stopped.is_none());
-        assert!(s.console.iter().any(|(_, l)| l.as_ref() == "both"), "{:?}", s.console);
+        assert!(s.console_has("both"), "{:?}", s.console);
     });
 }
 
@@ -668,7 +791,7 @@ fn env_option_reaches_perl(cx: &mut TestAppContext) {
     wait_until(cx, "the exit", |cx| cx.update(|_, cx| matches!(ws.read(cx).session.run_state, RunState::Exited(_))));
     cx.update(|_, cx| {
         let s = &ws.read(cx).session;
-        assert!(s.console.iter().any(|(_, l)| l.as_ref() == "greeting=hi there"), "{:?}", s.console);
+        assert!(s.console_has("greeting=hi there"), "{:?}", s.console);
     });
 }
 
