@@ -8,9 +8,12 @@ shows, side by side:
   execution order,
 - the **truth table** of any range of source lines you select, in a
   window of its own (as many as you like): the atomic conditions inside
-  the range as columns, and for every assignment where control leaves
-  the range (`return` / `die` / fall-through / `next` / `last`) with the
-  statements executed on the way.
+  the range as columns, and for every assignment the statements executed
+  on the way and where control leaves the range (`return` / `die` /
+  fall-through / `next` / `last`), as `setup(); for my $it (@items) {
+  tally($it); ++$n }; return $n`. A loop or `eval` body is shown in
+  braces, filtered by the row's values of the conditions inside it; a
+  statement whose condition is hidden is marked `?`.
 
 Built on [libperl-rs](https://github.com/hkoba/libperl-rs) and
 [LibPerlRs::Inspect](https://github.com/hkoba/perl-LibPerlRs-Inspect)
@@ -51,10 +54,11 @@ panel); the GUI talks to the worker over a control socket.
 
 | key / mouse | action |
 |---|---|
-| click a column header, or a chip in the `fixed:` / `hidden:` bands | cycle the condition: all rows → `T` only → `F` only → hidden (rows with the same values of the other conditions merge; the outcome cell lists what they reach) |
+| click a column header, or a chip in the `fixed:` / `hidden:` bands | cycle the condition: all rows → `T` only → `F` only → hidden (rows with the same values of the other conditions merge; the outcome cell lists the paths they reach, `#1 \| #3`) |
 | `ctrl`-click a column header | show the condition's line in the source |
 | hover a column header | the full condition text and its line |
-| click a row | colour its outcome, condition and statement lines in the source; the lines are listed under the table |
+| click a row | colour its outcome, condition and statement lines in the source; the statements are listed under the table, nested under their loop / `eval` header |
+| `outcome:` chip | the cells show the route's statements and the outcome (`trace`) or the outcome alone, `#i Lnn return …` (`exit`) |
 | `cells:` chip | the cells spell the condition / `¬`condition (the default when the headers fit) or `T` / `F` |
 | `conds:` chip, or `ctrl-i` | how conditions are identified: `strict` (the same value: a reassignment keeps tests apart, `defined($x = f())` ≡ a later `defined($x)`), `by expression` (reassignments ignored; an assignment is the expression as written), `by variable` (an assignment stands for its variable) |
 | `escape` | deselect the row |

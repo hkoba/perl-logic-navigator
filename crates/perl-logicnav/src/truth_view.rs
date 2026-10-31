@@ -21,7 +21,7 @@ use logicnav_protocol::{Call, Identity, LogicRangeParams, LogicRangeResult};
 use crate::scrollbar::{self, DragHost, ScrollbarDrag};
 use crate::session::PathHighlight;
 use crate::theme::Theme;
-use crate::truth_table::{ColState, RowArea, TruthTable};
+use crate::truth_table::{CellStyle, ColState, RowArea, TruthTable, path_trace};
 use crate::worker_client;
 use crate::workspace::{ClearSelection, CloseTruthWindow, CycleIdentity, Workspace, panel_title, short_path};
 
@@ -57,6 +57,9 @@ pub struct TruthWindow {
     /// on or off, or (`None`) whenever the headers are written out in
     /// full (few, short conditions).
     pub(crate) cell_texts: Option<bool>,
+    /// What an outcome cell shows: the route's statements and the
+    /// outcome, or the outcome alone.
+    pub(crate) cell_style: CellStyle,
     scrollbar_drag: Option<ScrollbarDrag>,
     focus: FocusHandle,
     pending: Option<Task<()>>,
@@ -99,6 +102,7 @@ impl TruthWindow {
             header_hover: None,
             header_mouse: None,
             cell_texts: None,
+            cell_style: CellStyle::Trace,
             scrollbar_drag: None,
             focus: cx.focus_handle(),
             pending: None,
@@ -648,6 +652,7 @@ impl TruthWindow {
         // keeps the headers horizontal when forced)
         let fits = full_width <= MAX_HEADER_CHARS;
         let cell_texts = self.cell_texts.unwrap_or(fits);
+        let cell_style = self.cell_style;
         let diagonal = !fits && !cell_texts;
         let widths: Vec<usize> = if diagonal {
             vec![1; free.len()]
@@ -676,9 +681,11 @@ impl TruthWindow {
                 let mut out = Vec::new();
                 for &p in &h.outcome.paths {
                     out.push((table.path_label(p), spec.paths[p].line));
-                    for s in &spec.paths[p].stmts {
+                    for s in path_trace(&spec, p, &h.inputs) {
                         let l = s.line.map(|l| format!("L{l} ")).unwrap_or_default();
-                        out.push((format!("    {l}{}", s.text), s.line));
+                        let q = if s.sure { "" } else { "? " };
+                        let indent = "    ".repeat(s.depth as usize + 1);
+                        out.push((format!("{indent}{q}{l}{}", s.text), s.line));
                     }
                 }
                 if h.outcome.none {
@@ -759,6 +766,23 @@ impl TruthWindow {
                         if cell_texts { "cond / ¬cond" } else { "T / F" },
                         if self.cell_texts.is_none() { " (auto)" } else { "" }
                     )),
+            )
+            .child(
+                div()
+                    .id("truth-outcome")
+                    .debug_selector(|| "truth-outcome".into())
+                    .px_1()
+                    .rounded_sm()
+                    .bg(chip_bg)
+                    .text_color(fg)
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .hover(|d| d.text_color(accent))
+                    .on_click(cx.listener(move |tw, _, _, cx| {
+                        tw.cell_style = cell_style.next();
+                        cx.notify();
+                    }))
+                    .child(format!("outcome: {}", cell_style.label())),
             )
             .when(shrunk, |d| {
                 d.child(
@@ -1030,7 +1054,7 @@ impl TruthWindow {
                                 .map(|(j, (v, w))| pad(&cell_text(*v, cell_texts.then(|| texts[j].as_str())), *w))
                                 .collect();
                             let cell = table.outcome(r).clone();
-                            let label = table.cell_label(&cell);
+                            let label = table.cell_label(r, cell_style);
                             let color = if cell.overflow {
                                 warn_fg
                             } else if cell.is_mixed() {

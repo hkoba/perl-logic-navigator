@@ -11,7 +11,7 @@ use logicnav_protocol::{Identity, SubRef};
 
 use crate::theme::Theme;
 use crate::session::{NodeState, RunState};
-use crate::truth_table::{ColState, RowArea};
+use crate::truth_table::{CellStyle, ColState, RowArea};
 use crate::truth_view::TruthWindow;
 use crate::workspace::{
     ClearSelection, CloseTruthWindow, CursorDown, CursorLeft, CursorRight, CursorUp, CycleIdentity, ExtendDown,
@@ -233,6 +233,23 @@ fn select_if_block_shows_truth_table(cx: &mut TestAppContext) {
         assert!(t.cells_as_text(), "one short condition: the cells spell it");
         assert_eq!(ws.read(cx).session.ir.as_ref().unwrap().sub_ref, SubRef::Named { name: "main::classify".into() });
     });
+    // the outcome cells: the statements on the route, then the outcome;
+    // the chip switches them to the outcome alone
+    let labels = |cx: &mut VisualTestContext| -> Vec<String> {
+        cx.update(|_, cx| {
+            tw.update(cx, |t, _| {
+                let style = t.cell_style;
+                let table = t.truth.as_mut().expect("table");
+                (0..2).map(|r| table.cell_label(r, style)).collect()
+            })
+        })
+    };
+    assert_eq!(labels(&mut tcx), ["fallthrough", "note(); return \"both\""]);
+    let chip = tcx.debug_bounds("truth-outcome").expect("outcome chip");
+    tcx.simulate_click(chip.center(), Modifiers::default());
+    tcx.run_until_parked();
+    tcx.update(|_, cx| assert_eq!(tw.read(cx).cell_style, CellStyle::Exit));
+    assert_eq!(labels(&mut tcx), ["#1 L11 fallthrough", "#0 L11 return \"both\""]);
 
     // right-click inside the selection: the context menu keeps the
     // selection; "by variable" opens a second window with that identity
@@ -706,6 +723,86 @@ fn many_conds_table_shrinks(cx: &mut TestAppContext) {
 
     cx.simulate_keystrokes("escape");
     cx.update(|_, cx| assert!(ws.read(cx).session.selection.is_none()));
+}
+
+/// A sub with a prefix, a loop whose body branches and an eval: the
+/// outcome cells trace every statement, the loop body nested and
+/// filtered by the row's values of its conditions.
+#[gpui::test]
+fn trace_loop_rows(cx: &mut TestAppContext) {
+    // SAFETY: single-threaded test setup before the worker is spawned
+    unsafe { std::env::set_var("LOGICNAV_WORKER", worker_binary()) };
+    let script = workspace_root().join("examples/perl/trace_loop.pl").to_string_lossy().into_owned();
+
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        Theme::install(cx);
+        cx.bind_keys([
+            KeyBinding::new("ctrl-shift-t", OpenTruthTable, Some("Workspace")),
+            KeyBinding::new("escape", ClearSelection, Some("Workspace")),
+        ]);
+    });
+    let (ws, cx) = cx.add_window_view(|_, cx| Workspace::new(vec![script.clone()], cx));
+    cx.update(|window, cx| {
+        let h = ws.read(cx).focus_handle_for_test();
+        window.focus(&h);
+    });
+    wait_until(cx, "the program to load", |cx| {
+        cx.update(|_, cx| {
+            let s = &ws.read(cx).session;
+            s.current_source().is_some() && !s.subs.is_empty() && s.ir.is_some()
+        })
+    });
+
+    // the body of `count`: lines 8-19
+    let x = px(NAV_W + 160.);
+    cx.simulate_mouse_down(point(x, source_line_y(8)), MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(point(x, source_line_y(8)), MouseButton::Left, Modifiers::default());
+    let shift = Modifiers { shift: true, ..Default::default() };
+    cx.simulate_mouse_down(point(x, source_line_y(19)), MouseButton::Left, shift);
+    cx.simulate_mouse_up(point(x, source_line_y(19)), MouseButton::Left, shift);
+    cx.update(|_, cx| assert_eq!(ws.read(cx).session.selection_range(), Some((8, 19))));
+    let (tw, _th, mut tcx) = open_truth_window(cx, &ws);
+    let conds = tcx.update(|_, cx| tw.read(cx).truth.as_ref().unwrap().spec().conds.clone());
+    assert_eq!(conds, ["$x", "$it", "$it eq \"stop\""]);
+    let label = |cx: &mut VisualTestContext, r: u32| -> String {
+        cx.update(|_, cx| {
+            tw.update(cx, |t, _| {
+                let style = t.cell_style;
+                t.truth.as_mut().expect("table").cell_label(r, style)
+            })
+        })
+    };
+    // $x = T, $it = T, $it eq "stop" = F (first column is the high bit)
+    assert_eq!(
+        label(&mut tcx, 0b110),
+        "my ($x, @items) = @_; setup(); my $n = 0; for my $it (@items) { tally($it); ++$n }; eval { risky() }; return $n"
+    );
+    assert_eq!(
+        label(&mut tcx, 0b100),
+        "my ($x, @items) = @_; setup(); my $n = 0; for my $it (@items) { next }; eval { risky() }; return $n"
+    );
+    assert_eq!(label(&mut tcx, 0b011), "my ($x, @items) = @_; setup(); return 0");
+    // with $it hidden the body statements that depend on it are unsure
+    tcx.update(|_, cx| tw.update(cx, |t, cx| t.truth_set_col(1, ColState::Hidden, cx)));
+    assert_eq!(
+        label(&mut tcx, 0b10),
+        "my ($x, @items) = @_; setup(); my $n = 0; for my $it (@items) { ?next; ?tally($it); ?++$n }; eval { risky() }; return $n"
+    );
+    // clicking the row colours the statement lines, the loop body included
+    let b = tcx.debug_bounds("truth-row-2").expect("row 2 is laid out");
+    tcx.simulate_mouse_down(b.center(), MouseButton::Left, Modifiers::default());
+    tcx.simulate_mouse_up(b.center(), MouseButton::Left, Modifiers::default());
+    tcx.run_until_parked();
+    cx.update(|_, cx| {
+        let w = ws.read(cx);
+        let h = w.session.path_highlight.as_ref().expect("highlight");
+        for l in [9, 12, 13, 14, 16, 18] {
+            assert!(h.stmt_lines.contains(&l), "line {l} in {h:?}");
+        }
+        assert!(!h.stmt_lines.contains(&15), "`last` contradicts the row: {h:?}");
+        assert!(h.outcome_lines.contains(&19), "{h:?}");
+    });
 }
 
 /// `defined($x = a()) and $x >= 3` / `elsif (defined($x = b()) and $x < 3)`:

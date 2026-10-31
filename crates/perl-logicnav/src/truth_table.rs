@@ -86,6 +86,119 @@ impl OutcomeCell {
     }
 }
 
+/// What an outcome cell shows for a row with a single outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CellStyle {
+    /// The statements executed on the route, then the outcome
+    /// (`log_it("go"); note(); return "both"`).
+    #[default]
+    Trace,
+    /// The outcome only, as `#i Lnn kind exprs`.
+    Exit,
+}
+
+impl CellStyle {
+    pub fn next(self) -> CellStyle {
+        match self {
+            CellStyle::Trace => CellStyle::Exit,
+            CellStyle::Exit => CellStyle::Trace,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CellStyle::Trace => "trace",
+            CellStyle::Exit => "exit",
+        }
+    }
+}
+
+/// One statement of a path's trace under an assignment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceLine {
+    /// Nesting under a loop / eval header (see `StmtRef::depth`).
+    pub depth: u32,
+    pub line: Option<u32>,
+    pub text: String,
+    /// The statement's guard holds; `false` when it depends on a hidden
+    /// condition.
+    pub sure: bool,
+}
+
+/// The statements of path `p` that run under the partial assignment `a`
+/// (`None` = hidden): those whose guard is not contradicted. A guard on
+/// an unassigned condition makes the line unsure.
+pub fn path_trace(spec: &LogicSpec, p: usize, a: &[Option<bool>]) -> Vec<TraceLine> {
+    spec.paths[p]
+        .stmts
+        .iter()
+        .filter_map(|s| {
+            let mut sure = true;
+            for l in &s.when {
+                match a.get(l.cond).copied().flatten() {
+                    Some(v) if v != l.value => return None,
+                    Some(_) => {}
+                    None => sure = false,
+                }
+            }
+            Some(TraceLine {
+                depth: s.depth,
+                line: s.line,
+                text: s.text.clone(),
+                sure,
+            })
+        })
+        .collect()
+}
+
+/// `kind exprs` of path `p` (`return "both"`, `fallthrough`).
+pub fn outcome_text(spec: &LogicSpec, p: usize) -> String {
+    let path = &spec.paths[p];
+    let exprs = path.exprs.join(", ");
+    if exprs.is_empty() {
+        path.kind.clone()
+    } else {
+        format!("{} {exprs}", path.kind)
+    }
+}
+
+/// The trace of path `p` under `a` as one line: statements joined by
+/// `; `, the body under a header in braces, unsure statements marked
+/// `?`, the outcome last.
+pub fn trace_text(spec: &LogicSpec, p: usize, a: &[Option<bool>]) -> String {
+    let lines = path_trace(spec, p, a);
+    let mut out = String::new();
+    let mut depth = 0;
+    for (i, l) in lines.iter().enumerate() {
+        while depth > l.depth {
+            out.push_str(" }");
+            depth -= 1;
+        }
+        if out.ends_with('{') {
+            out.push(' ');
+        } else if !out.is_empty() {
+            out.push_str("; ");
+        }
+        if !l.sure {
+            out.push('?');
+        }
+        out.push_str(&l.text);
+        if lines.get(i + 1).is_some_and(|n| n.depth > l.depth) {
+            out.push_str(" {");
+            depth += 1;
+        }
+    }
+    while depth > 0 {
+        out.push_str(" }");
+        depth -= 1;
+    }
+    if !out.is_empty() {
+        out.push_str("; ");
+    }
+    out.push_str(&outcome_text(spec, p));
+    out
+}
+
 /// Rows to leave out, by outcome. A mixed row stays while one of its
 /// outcomes is visible.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -380,7 +493,7 @@ impl TruthTable {
         for &p in &outcome.paths {
             let path = &spec.paths[p];
             conds.extend(path.when.iter().map(|l| l.cond));
-            stmt_lines.extend(path.stmts.iter().filter_map(|s| s.line));
+            stmt_lines.extend(path_trace(spec, p, &inputs).iter().filter_map(|s| s.line));
             if let Some(l) = path.line {
                 outcome_lines.push((p, l));
             }
@@ -406,11 +519,16 @@ impl TruthTable {
         path_label(&self.spec, i)
     }
 
-    /// The text of an outcome cell: the full label of a single path, `-`
+    /// The text of row `r`'s outcome cell: a single path in the given
+    /// style (its trace under the row's assignment, or its label), `-`
     /// for no path, `#1 | #3 | -` when mixed, ` ?` appended on overflow.
-    pub fn cell_label(&self, c: &OutcomeCell) -> String {
+    pub fn cell_label(&mut self, r: u32, style: CellStyle) -> String {
+        let c = self.outcome(r).clone();
         let mut s = match c.only() {
-            Some(Some(p)) => self.path_label(p),
+            Some(Some(p)) => match style {
+                CellStyle::Trace => trace_text(&self.spec, p, &self.assignment(r)),
+                CellStyle::Exit => self.path_label(p),
+            },
             Some(None) => "-".to_string(),
             None => {
                 let mut parts: Vec<String> = c.paths.iter().map(|p| format!("#{p}")).collect();
@@ -429,12 +547,7 @@ impl TruthTable {
 
 pub fn path_label(spec: &LogicSpec, i: usize) -> String {
     let p = &spec.paths[i];
-    let exprs = p.exprs.join(", ");
-    let what = if exprs.is_empty() {
-        p.kind.clone()
-    } else {
-        format!("{} {exprs}", p.kind)
-    };
+    let what = outcome_text(spec, i);
     match p.line {
         Some(l) => format!("#{i} L{l} {what}"),
         None => format!("#{i} {what}"),
@@ -526,8 +639,42 @@ mod tests {
                 .map(|&(l, t)| StmtRef {
                     line: Some(l),
                     text: t.into(),
+                    depth: 0,
+                    when: Vec::new(),
                 })
                 .collect(),
+        }
+    }
+
+    fn stmt(line: u32, depth: u32, text: &str, when: &[(usize, bool)]) -> StmtRef {
+        StmtRef {
+            line: Some(line),
+            text: text.into(),
+            depth,
+            when: when.iter().map(|&(cond, value)| CondLit { cond, value }).collect(),
+        }
+    }
+
+    /// `sub { setup(); for my $it (@items) { next unless $it; tally($it) } return $n }`
+    /// as a full trace: one path, with the loop body guarded by `$it`.
+    fn loop_spec() -> LogicSpec {
+        let mut p = path(Some(9), "return", &["$n"], &[(0, true)], &[]);
+        p.stmts = vec![
+            stmt(2, 0, "setup()", &[]),
+            stmt(4, 0, "for my $it (@items)", &[]),
+            stmt(5, 1, "next", &[(1, false)]),
+            stmt(6, 1, "tally($it)", &[(1, true)]),
+            stmt(8, 0, "eval", &[]),
+            stmt(8, 1, "risky()", &[]),
+        ];
+        LogicSpec {
+            conds: vec!["$x".into(), "$it".into()],
+            paths: vec![path(Some(3), "return", &["0"], &[(0, false)], &[]), p],
+            table: None,
+            cond_sites: vec![
+                vec![inspect_core::passes::logic::CondSite { node: 3, line: Some(3), neg: false, text: String::new() }],
+                vec![inspect_core::passes::logic::CondSite { node: 9, line: Some(5), neg: false, text: String::new() }],
+            ],
         }
     }
 
@@ -671,12 +818,47 @@ mod tests {
             }
         );
         assert!(mixed.is_mixed());
-        assert_eq!(t.cell_label(&mixed), "#1 | -");
-        assert_eq!(
-            t.cell_label(&OutcomeCell::single(Some(0))),
-            "#0 L3 return 0"
-        );
+        assert_eq!(t.cell_label(1, CellStyle::Trace), "#1 | -");
+        assert_eq!(t.cell_label(1, CellStyle::Exit), "#1 | -");
+        assert_eq!(t.cell_label(0, CellStyle::Exit), "#0 L3 return 0");
+        assert_eq!(t.cell_label(0, CellStyle::Trace), "return 0");
         assert_eq!(t.hidden_cols().collect::<Vec<_>>(), [1]);
+        t.show_all();
+        assert_eq!(t.cell_label(3, CellStyle::Trace), "note(); fallthrough");
+        assert_eq!(t.cell_label(3, CellStyle::Exit), "#1 L7 fallthrough");
+    }
+
+    #[test]
+    fn trace_filters_nested_guards() {
+        let spec = loop_spec();
+        let both = [Some(true), Some(true)];
+        let traced = path_trace(&spec, 1, &both);
+        let lines: Vec<(u32, &str, bool)> = traced.iter().map(|l| (l.depth, l.text.as_str(), l.sure)).collect();
+        assert_eq!(
+            lines,
+            [(0, "setup()", true), (0, "for my $it (@items)", true), (1, "tally($it)", true), (0, "eval", true), (1, "risky()", true)],
+            "the `next` route is contradicted by $it = T"
+        );
+        assert_eq!(
+            trace_text(&spec, 1, &both),
+            "setup(); for my $it (@items) { tally($it) }; eval { risky() }; return $n"
+        );
+        assert_eq!(
+            trace_text(&spec, 1, &[Some(true), Some(false)]),
+            "setup(); for my $it (@items) { next }; eval { risky() }; return $n"
+        );
+        // $it hidden: both body statements, unsure
+        assert_eq!(
+            trace_text(&spec, 1, &[Some(true), None]),
+            "setup(); for my $it (@items) { ?next; ?tally($it) }; eval { risky() }; return $n"
+        );
+        assert_eq!(trace_text(&spec, 0, &[Some(false), None]), "return 0");
+
+        let mut t = TruthTable::new(spec);
+        assert_eq!(t.cell_label(3, CellStyle::Trace), "setup(); for my $it (@items) { tally($it) }; eval { risky() }; return $n");
+        assert_eq!(t.highlight(3).stmt_lines, [2, 4, 6, 8], "the contradicted `next` line is not highlighted");
+        t.set_state(1, ColState::Hidden);
+        assert_eq!(t.highlight(1).stmt_lines, [2, 4, 5, 6, 8], "unsure lines are highlighted");
     }
 
     #[test]
