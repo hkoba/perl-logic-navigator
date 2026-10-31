@@ -29,6 +29,7 @@ use crate::calls;
 use crate::index::Index;
 use crate::perldb;
 use crate::transport::Transport;
+use crate::values::{self, Registry, ValueTable};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -71,6 +72,8 @@ pub struct Session {
     perl: Option<Perl>,
     main_file: Option<String>,
     index: Index,
+    /// Referents handed to the GUI by `eval_string` / `expand_value`.
+    values: ValueTable,
     /// perl's library directories (`%Config`), longest first.
     lib_dirs: Vec<(String, FileKind)>,
     phase: Phase,
@@ -90,6 +93,7 @@ impl Session {
             perl: None,
             main_file: None,
             index: Index::default(),
+            values: ValueTable::default(),
             lib_dirs: Vec::new(),
             phase: Phase::Unloaded,
             after: After::Nothing,
@@ -194,7 +198,13 @@ impl Session {
             Call::SubIr(p) => ok(self.ir(p.sub_ref)?),
             Call::MainIr => ok(self.ir(SubRef::Main)?),
             Call::LogicRange(p) => ok(self.logic_range(p)?),
-            Call::Shutdown => ok(Value::Null),
+            Call::Shutdown => {
+                let Session { perl, values, .. } = self;
+                if let Some(perl) = perl {
+                    values.release_all(perl);
+                }
+                ok(Value::Null)
+            }
             Call::Run => {
                 self.require_startable()?;
                 self.after = After::Run;
@@ -225,10 +235,26 @@ impl Session {
                 ok(r)
             }
             Call::EvalString(p) => {
-                let perl = self.require_callable()?;
-                let r = calls::eval_string(perl, &p.code);
+                self.require_callable()?;
+                let Session { perl: Some(perl), values: table, index, .. } = self else { unreachable!() };
+                let mut reg = Registry { table, index };
+                let r = calls::eval_string(perl, &p.code, |sv| values::describe(perl, sv, Some(&mut reg)));
                 self.after_perl_call();
                 ok(r)
+            }
+            Call::ExpandValue(p) => {
+                self.require_callable()?;
+                let Session { perl: Some(perl), values: table, index, .. } = self else { unreachable!() };
+                let r = values::expand(perl, &mut Registry { table, index }, &p)?;
+                self.after_perl_call();
+                ok(r)
+            }
+            Call::ReleaseValues(p) => {
+                self.require_callable()?;
+                let Session { perl: Some(perl), values, .. } = self else { unreachable!() };
+                values.release(perl, &p.handles);
+                self.after_perl_call();
+                ok(Value::Null)
             }
             Call::Stack => {
                 let perl = self.perl.as_ref().ok_or("program not loaded (send `load` first)")?;
@@ -620,8 +646,8 @@ fn lib_dirs(perl: &Perl) -> Vec<(String, FileKind)> {
         "require Config; join qq(\n), map {{ $Config::Config{{$_}} // '' }} qw({})",
         KEYS.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(" ")
     );
-    let r = calls::eval_string(perl, &code);
-    let Some(text) = r.values.first() else { return Vec::new() };
+    let r = calls::eval_string(perl, &code, |sv| values::describe(perl, sv, None));
+    let Some(text) = r.values.first().map(|v| v.display()) else { return Vec::new() };
     let mut out: Vec<(String, FileKind)> = text
         .lines()
         .zip(KEYS.iter())

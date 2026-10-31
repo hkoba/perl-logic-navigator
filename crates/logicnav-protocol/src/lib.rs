@@ -31,7 +31,7 @@ pub use inspect_core::passes::logic::{self, Identity, LogicSpec, RangeLogic};
 pub use inspect_core::passes::{StmtSpan, statement_tree};
 
 /// Version of this protocol, exchanged by `hello`.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// One request line.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -78,8 +78,15 @@ pub enum Call {
     /// Call a named sub with arguments given as perl expressions.
     CallSub(CallSubParams),
     /// `eval` a string. At a stop it sees the lexicals of the stopped
-    /// statement (like the perl debugger's own `eval`).
+    /// statement (like the perl debugger's own `eval`). Answers an
+    /// [`EvalResult`]; references in it stay alive in the worker until
+    /// released.
     EvalString(EvalStringParams),
+    /// A page of the elements of a reference returned by `eval_string`
+    /// (or by an earlier `expand_value`).
+    ExpandValue(ExpandValueParams),
+    /// Drop the worker's hold on these values.
+    ReleaseValues(ReleaseValuesParams),
     /// The call stack at a stop, innermost frame first.
     Stack,
 }
@@ -394,6 +401,120 @@ pub struct EvalStringParams {
     pub code: String,
 }
 
+/// A value of the program, as the console shows it. References are
+/// handles: the worker keeps the referent alive until `release_values`,
+/// and `expand_value` lists its elements.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PerlValue {
+    Undef,
+    /// A number, as perl prints it.
+    Num { text: String },
+    /// A string (not quoted).
+    Str { text: String },
+    Ref {
+        handle: u64,
+        /// The referent's address: equal for the same referent.
+        addr: u64,
+        /// `sv_reftype`: `ARRAY`, `HASH`, `SCALAR`, `REF`, `CODE`, `GLOB`,
+        /// `REGEXP`, `IO`, …
+        reftype: String,
+        /// The class when blessed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        class: Option<String>,
+        /// Elements of an array / keys of a hash (`None` when unknown:
+        /// tied, or not a container).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        len: Option<usize>,
+        /// One line of its contents: `[1, "a", {…}]`, `main::f (t.pl:3-9)`,
+        /// `(?^i:x)`.
+        preview: String,
+        /// For `CODE`: the sub, for the GUI to show.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sub_ref: Option<SubRef>,
+    },
+    /// Anything else, described: a bare glob `*main::STDOUT`, a tied
+    /// scalar.
+    Other { text: String },
+}
+
+impl PerlValue {
+    /// Whether `expand_value` can list its elements (an empty or tied
+    /// container has none to list).
+    pub fn expandable(&self) -> bool {
+        match self {
+            PerlValue::Ref { reftype, len, .. } => match reftype.as_str() {
+                "ARRAY" | "HASH" => len.is_some_and(|n| n > 0),
+                "SCALAR" | "REF" | "GLOB" => true,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// `Foo=HASH(0x…)` for a reference, as perl spells it.
+    pub fn ref_name(&self) -> Option<String> {
+        match self {
+            PerlValue::Ref { addr, reftype, class, .. } => Some(match class {
+                Some(c) => format!("{c}={reftype}({addr:#x})"),
+                None => format!("{reftype}({addr:#x})"),
+            }),
+            _ => None,
+        }
+    }
+
+    /// The value on one line: what `=> ` prints. Strings are bare, as
+    /// before; a reference is its name and preview.
+    pub fn display(&self) -> String {
+        match self {
+            PerlValue::Undef => "undef".into(),
+            PerlValue::Num { text } | PerlValue::Str { text } | PerlValue::Other { text } => text.clone(),
+            PerlValue::Ref { preview, .. } => {
+                let name = self.ref_name().unwrap_or_default();
+                if preview.is_empty() { name } else { format!("{name} {preview}") }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalResult {
+    pub values: Vec<PerlValue>,
+    /// `$@` when the eval died.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExpandValueParams {
+    pub handle: u64,
+    /// First element (array index, or position in the sorted keys).
+    #[serde(default)]
+    pub offset: usize,
+    /// At most this many elements.
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ValueEntry {
+    /// The index, the key, `$$` (a scalar ref's referent) or a glob's
+    /// slot (`SCALAR`, `ARRAY`, `HASH`, `CODE`, `IO`).
+    pub key: String,
+    pub value: PerlValue,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExpandResult {
+    pub entries: Vec<ValueEntry>,
+    /// All the elements (`entries` is one page of them).
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReleaseValuesParams {
+    pub handles: Vec<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoppedParams {
     pub reason: StopReason,
@@ -470,6 +591,68 @@ mod tests {
             serde_json::to_value(Request { id: 1, call: Call::Files }).unwrap(),
             json!({"id":1,"method":"files"})
         );
+    }
+
+    #[test]
+    fn perl_value_wire_format() {
+        let v = PerlValue::Ref {
+            handle: 3,
+            addr: 0x1234,
+            reftype: "HASH".into(),
+            class: None,
+            len: Some(2),
+            preview: "{a: 1, b: […]}".into(),
+            sub_ref: None,
+        };
+        let j = serde_json::to_value(&v).unwrap();
+        assert_eq!(j["kind"], json!("ref"));
+        assert_eq!(j["handle"], json!(3));
+        assert!(j.get("class").is_none(), "{j}");
+        assert!(j.get("sub_ref").is_none());
+        assert_eq!(serde_json::from_value::<PerlValue>(j).unwrap(), v);
+        assert_eq!(v.display(), "HASH(0x1234) {a: 1, b: […]}");
+        assert!(v.expandable());
+        let o = PerlValue::Ref {
+            handle: 4,
+            addr: 0x10,
+            reftype: "ARRAY".into(),
+            class: Some("Foo".into()),
+            len: None,
+            preview: "tied ARRAY".into(),
+            sub_ref: None,
+        };
+        assert_eq!(o.ref_name().as_deref(), Some("Foo=ARRAY(0x10)"));
+        assert!(!o.expandable(), "a tied array has no known elements");
+        assert_eq!(serde_json::to_value(PerlValue::Undef).unwrap(), json!({"kind":"undef"}));
+        assert_eq!(
+            serde_json::to_value(PerlValue::Str { text: "a".into() }).unwrap(),
+            json!({"kind":"str","text":"a"})
+        );
+        let r: EvalResult = serde_json::from_str(r#"{"values":[{"kind":"num","text":"42"}]}"#).unwrap();
+        assert_eq!(r.values[0].display(), "42");
+        assert_eq!(r.error, None);
+    }
+
+    #[test]
+    fn expand_and_release_requests() {
+        let r = Request {
+            id: 9,
+            call: Call::ExpandValue(ExpandValueParams { handle: 3, offset: 100, limit: 100 }),
+        };
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["method"], json!("expand_value"));
+        assert_eq!(v["params"]["offset"], json!(100));
+        assert_eq!(serde_json::from_value::<Request>(v).unwrap(), r);
+        let r: Request = serde_json::from_str(r#"{"id":1,"method":"expand_value","params":{"handle":1,"limit":10}}"#).unwrap();
+        assert_eq!(r.call, Call::ExpandValue(ExpandValueParams { handle: 1, offset: 0, limit: 10 }));
+        let r = Request { id: 2, call: Call::ReleaseValues(ReleaseValuesParams { handles: vec![1, 2] }) };
+        assert_eq!(serde_json::to_value(&r).unwrap()["method"], json!("release_values"));
+        let e: ExpandResult = serde_json::from_str(
+            r#"{"entries":[{"key":"0","value":{"kind":"undef"}}],"total":1}"#,
+        )
+        .unwrap();
+        assert_eq!(e.entries[0].key, "0");
+        assert_eq!(e.total, 1);
     }
 
     #[test]

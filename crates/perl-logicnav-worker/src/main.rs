@@ -15,6 +15,7 @@ mod index;
 mod perldb;
 mod session;
 mod transport;
+mod values;
 
 use std::process::ExitCode;
 

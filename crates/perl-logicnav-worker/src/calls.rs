@@ -5,9 +5,11 @@
 //! `G_EVAL`, so a `die` comes back as `error`; an `exit` does not: it
 //! longjmps to `perl_run` (or ends the worker when nothing is running).
 
-use libperl_rs::{Perl, Sv};
+use libperl_rs::Perl;
 use libperl_rs::{self as sys, thx};
-use logicnav_protocol::CallSubResult;
+use logicnav_protocol::{CallSubResult, EvalResult, PerlValue};
+
+use crate::values;
 
 /// `$@` if it is non-empty.
 pub fn errsv(perl: &Perl) -> Option<String> {
@@ -47,15 +49,15 @@ unsafe fn push_sv(my_perl: *mut sys::PerlInterpreter, sv: *mut sys::SV) {
     }
 }
 
-/// Take `count` values off the stack, stringified (`undef` for undef).
-unsafe fn pop_values(perl: &Perl, count: isize) -> Vec<String> {
+/// Take `count` values off the stack, each through `describe` (they are
+/// still alive: the caller's scope has not freed its temps yet).
+unsafe fn pop_values(perl: &Perl, count: isize, mut describe: impl FnMut(*mut sys::SV) -> PerlValue) -> Vec<PerlValue> {
     let my_perl = perl.as_ptr();
     let mut out = Vec::with_capacity(count.max(0) as usize);
     unsafe {
         let sp = sys::PL_stack_sp!(my_perl);
         for i in (0..count).rev() {
-            let p = *sp.offset(-i);
-            out.push(stringify(perl, p));
+            out.push(describe(*sp.offset(-i)));
         }
         if count > 0 {
             *sys::PL_stack_sp_ptr!(my_perl) = sp.offset(-count);
@@ -64,18 +66,11 @@ unsafe fn pop_values(perl: &Perl, count: isize) -> Vec<String> {
     out
 }
 
-fn stringify(perl: &Perl, p: *mut sys::SV) -> String {
-    if p.is_null() || unsafe { sys::SvOK(p) } == 0 {
-        return "undef".to_string();
-    }
-    let sv = unsafe { Sv::from_raw_unchecked(p) };
-    String::from_utf8_lossy(sv.pv(perl)).into_owned()
-}
-
-struct Scope(*mut sys::PerlInterpreter);
+/// `ENTER; SAVETMPS` … `FREETMPS; LEAVE` around a call into perl.
+pub(crate) struct Scope(*mut sys::PerlInterpreter);
 
 impl Scope {
-    fn enter(my_perl: *mut sys::PerlInterpreter) -> Scope {
+    pub(crate) fn enter(my_perl: *mut sys::PerlInterpreter) -> Scope {
         unsafe {
             thx::Perl_push_scope(my_perl);
             thx::Perl_savetmps(my_perl);
@@ -85,7 +80,7 @@ impl Scope {
 
     /// `FREETMPS; LEAVE` — explicit, not in `Drop`: a longjmp through
     /// this frame must not run it.
-    fn leave(self) {
+    pub(crate) fn leave(self) {
         unsafe {
             if sys::PL_tmps_ix!(self.0) > sys::PL_tmps_floor!(self.0) {
                 thx::Perl_free_tmps(self.0);
@@ -104,7 +99,7 @@ unsafe fn eval_arg(perl: &Perl, expr: &str) -> Result<*mut sys::SV, String> {
         thx::Perl_sv_2mortal(my_perl, code);
         let n = thx::Perl_eval_sv(my_perl, code, sys::G_SCALAR as sys::I32);
         if let Some(e) = errsv(perl) {
-            pop_values(perl, n);
+            pop_values(perl, n, |_| PerlValue::Undef);
             return Err(e);
         }
         let sp = sys::PL_stack_sp!(my_perl);
@@ -147,15 +142,16 @@ pub fn call_sub(perl: &Perl, name: &str, args: &[String]) -> Result<CallSubResul
             (sys::G_LIST | sys::G_EVAL) as sys::I32,
         );
         let error = errsv(perl);
-        let values = pop_values(perl, n);
-        CallSubResult { values, error }
+        let values = pop_values(perl, n, |sv| values::describe(perl, sv, None));
+        CallSubResult { values: values.iter().map(PerlValue::display).collect(), error }
     };
     scope.leave();
     Ok(result)
 }
 
-/// `eval` a string in list context.
-pub fn eval_string(perl: &Perl, code: &str) -> CallSubResult {
+/// `eval` a string in list context. `describe` sees each returned SV
+/// before the temps are freed (so it can take a count on a referent).
+pub fn eval_string(perl: &Perl, code: &str, describe: impl FnMut(*mut sys::SV) -> PerlValue) -> EvalResult {
     let my_perl = perl.as_ptr();
     let scope = Scope::enter(my_perl);
     let result = unsafe {
@@ -163,8 +159,8 @@ pub fn eval_string(perl: &Perl, code: &str) -> CallSubResult {
         thx::Perl_sv_2mortal(my_perl, sv);
         let n = thx::Perl_eval_sv(my_perl, sv, sys::G_LIST as sys::I32);
         let error = errsv(perl);
-        let values = pop_values(perl, n);
-        CallSubResult { values, error }
+        let values = pop_values(perl, n, describe);
+        EvalResult { values, error }
     };
     scope.leave();
     result
