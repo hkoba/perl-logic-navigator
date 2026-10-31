@@ -142,6 +142,28 @@ fn guard_pl_end_to_end() {
     assert_eq!(lr.range.logic.conds, ["$y"]);
     let kinds: Vec<&str> = lr.range.logic.paths.iter().map(|p| p.kind.as_str()).collect();
     assert_eq!(kinds, ["return", "fallthrough"]);
+    // the body after the guard: every statement on a route is recorded,
+    // the unconditional `log_it("go")` included
+    let lr: LogicRangeResult = result(
+        w.call(Call::LogicRange(LogicRangeParams {
+            file: script.clone(),
+            start: 8,
+            end: 14,
+            identity: Identity::Strict,
+        }))
+        .unwrap(),
+    );
+    let traces: Vec<(&str, Vec<&str>)> = lr
+        .range
+        .logic
+        .paths
+        .iter()
+        .map(|p| (p.kind.as_str(), p.stmts.iter().map(|s| s.text.as_str()).collect()))
+        .collect();
+    assert_eq!(
+        traces,
+        [("return", vec!["log_it(\"go\")", "note()"]), ("return", vec!["log_it(\"go\")", "done()"])]
+    );
 
     // the main program: statements under `leave`, and the anonymous sub
     let main_ir: IrResult = result(w.call(Call::MainIr).unwrap());
