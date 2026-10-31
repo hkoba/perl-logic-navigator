@@ -200,3 +200,27 @@ pub fn render(handle: &ScrollHandle, color: Hsla, active: bool) -> Option<Div> {
             .child(thumb),
     )
 }
+
+/// Scroll a `uniform_list` just enough to show item `ix` (nothing when it
+/// is already in view): what a cursor key expects.
+pub fn keep_item_visible(handle: &gpui::UniformListScrollHandle, ix: usize) {
+    use gpui::ScrollStrategy;
+    let (item_h, top, view_h) = {
+        let st = handle.0.borrow();
+        let Some(size) = st.last_item_size else {
+            drop(st);
+            handle.scroll_to_item(ix, ScrollStrategy::Center);
+            return;
+        };
+        (size.item.height, -st.base_handle.offset().y, st.base_handle.bounds().size.height)
+    };
+    if view_h <= px(0.) || item_h <= px(0.) {
+        return;
+    }
+    let y0 = item_h * ix as f32;
+    if y0 < top {
+        handle.scroll_to_item(ix, ScrollStrategy::Top);
+    } else if y0 + item_h > top + view_h {
+        handle.scroll_to_item(ix, ScrollStrategy::Bottom);
+    }
+}

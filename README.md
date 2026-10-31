@@ -32,7 +32,9 @@ panel); the GUI talks to the worker over a control socket.
 
 | key / mouse | action |
 |---|---|
-| click a file or sub in the left panel | show it in the source view; a file other than the program lists its subs only while unfolded (click folds / unfolds) |
+| click a file or sub in the left panel | show it in the source view; a file lists its subs while unfolded (click a file name to fold / unfold it; a file shown by other means unfolds) |
+| `up` / `down` | move the selection of the pane last clicked (its title is highlighted): the stack frame, the navigator row (a sub is shown as it is reached), the source line (`shift` extends the range), the OpTree row |
+| `left` / `right` | navigator: fold / unfold the file (on a sub, `left` goes up to its file; on an unfolded file, `right` enters it); OpTree (tree order): collapse / expand (`left` on a leaf goes up to its parent) |
 | `tab: N` chip in the source title, or `ctrl-shift-i` | tab width 4 → 2 → 8 |
 | `ctrl-f`, type | filter the left panel by file name / sub name (`escape` clears, then leaves) |
 | `libs (N)` at the top of the left panel | also list files from perl's library directories (`%Config`: privlib, archlib, site, vendor); hidden by default |
@@ -75,7 +77,8 @@ A stop highlights the line, selects its op in the OpTree and switches the
 source / OpTree to the sub it is in (anonymous and string-eval'd subs
 included: their source comes from the interpreter). The toolbar shows the
 innermost frame, and the stack appears above the navigator: the stop
-first, then each caller at its call site; click a frame to show it. Subs defined while running (string evals) appear in the
+first, then each caller at its call site; click a frame (or walk them
+with `up` / `down`) to show it. Subs defined while running (string evals) appear in the
 navigator as they come. While the program runs freely the worker is inside
 `perl_run` and answers requests only at the next stop or at exit; the
 program cannot be run twice in one worker.

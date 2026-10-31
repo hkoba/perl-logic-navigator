@@ -24,7 +24,8 @@ use gpui::{
 };
 use theme::Theme;
 use workspace::{
-    ClearSelection, CloseTruthWindow, CycleIdentity, CycleTabWidth, FocusEval, FocusNavFilter, OpenTruthTable, Quit,
+    ClearSelection, CloseTruthWindow, CursorDown, CursorLeft, CursorRight, CursorUp, CycleIdentity, CycleTabWidth,
+    ExtendDown, ExtendUp, FocusEval, FocusNavFilter, OpenTruthTable, Quit,
     RunOrContinue, StepLine, StepOver, ToggleBreakpoint, ToggleConsole, ToggleOpTree, ToggleOpTreeMode,
     Workspace,
 };
@@ -123,6 +124,13 @@ fn main() {
             KeyBinding::new("ctrl-o", ToggleOpTree, Some("Workspace")),
             KeyBinding::new("ctrl-p", ToggleConsole, Some("Workspace")),
             KeyBinding::new("ctrl-shift-i", CycleTabWidth, Some("Workspace")),
+            // cursor keys in the pane last clicked
+            KeyBinding::new("up", CursorUp, Some("Workspace")),
+            KeyBinding::new("down", CursorDown, Some("Workspace")),
+            KeyBinding::new("shift-up", ExtendUp, Some("Workspace")),
+            KeyBinding::new("shift-down", ExtendDown, Some("Workspace")),
+            KeyBinding::new("left", CursorLeft, Some("Workspace")),
+            KeyBinding::new("right", CursorRight, Some("Workspace")),
             // in a truth-table window
             KeyBinding::new("ctrl-i", CycleIdentity, Some("TruthWindow")),
             KeyBinding::new("escape", ClearSelection, Some("TruthWindow")),

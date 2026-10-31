@@ -52,9 +52,36 @@ actions!(
         /// truth-table window).
         CycleIdentity,
         /// Tab width of the source view: 8 → 4 → 2 → 8.
-        CycleTabWidth
+        CycleTabWidth,
+        /// Move the selection of the active pane (stack, navigator,
+        /// source, OpTree) up / down one row.
+        CursorUp,
+        CursorDown,
+        /// Source: extend the selection by a line.
+        ExtendUp,
+        ExtendDown,
+        /// Navigator / OpTree: fold (or go to the parent), unfold (or go
+        /// to the first child).
+        CursorLeft,
+        CursorRight
     ]
 );
+
+/// The panel cursor keys act on: the last one clicked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pane {
+    Stack,
+    Nav,
+    Source,
+    OpTree,
+}
+
+/// A row of the navigator, by what it stands for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NavKey {
+    File(String),
+    Sub(SubRef),
+}
 
 /// Tab widths the source view cycles through.
 pub(crate) const TAB_WIDTHS: [usize; 3] = [8, 4, 2];
@@ -90,9 +117,17 @@ pub struct Workspace {
     pub(crate) show_console: bool,
     /// Columns per tab in the source view (see `TAB_WIDTHS`).
     pub(crate) tab_width: usize,
-    /// Files whose subs are listed in the navigator. Others show their
-    /// name only; the current file is always listed.
+    /// Files whose subs are listed in the navigator; the others show
+    /// their name only. A file joins when it is shown; click / the
+    /// cursor keys fold and unfold.
     pub(crate) nav_expanded: HashSet<String>,
+    /// The panel the cursor keys move in.
+    pub(crate) pane: Pane,
+    /// A navigator row the cursor keys landed on that is not the current
+    /// sub (a file name); `None` means the current sub's row.
+    nav_cursor: Option<NavKey>,
+    /// The stack frame shown last (0 = the stop).
+    stack_cursor: usize,
     pub(crate) optree_mode: OpTreeMode,
     pub(crate) optree_rows: Arc<Vec<OpRow>>,
     collapsed: HashSet<u32>,
@@ -132,6 +167,9 @@ impl Workspace {
             truth_windows: Vec::new(),
             highlight_owner: None,
             context_menu: None,
+            pane: Pane::Source,
+            nav_cursor: None,
+            stack_cursor: 0,
             show_optree: true,
             show_console: true,
             tab_width: 4,
@@ -283,6 +321,8 @@ impl Workspace {
             self.drag_anchor = None;
         }
         self.session.current_file = Some(file.clone());
+        // a shown file lists its subs (until folded)
+        self.nav_expanded.insert(file.clone());
         if self.session.sources.contains_key(&file) {
             if let Some(l) = line {
                 self.reveal_line(l);
@@ -336,6 +376,7 @@ impl Workspace {
         }
         self.session.current_sub = Some(r.clone());
         self.session.selected_op = None;
+        self.nav_cursor = None;
         let call = match r {
             SubRef::Main => Call::MainIr,
             ref other => Call::SubIr(SubIrParams {
@@ -476,6 +517,7 @@ impl Workspace {
             let keep_sel = self.session.selection;
             self.session.current_sub = Some(target.clone());
             self.session.selected_op = None;
+            self.nav_cursor = None;
             let call = match target {
                 SubRef::Main => Call::MainIr,
                 ref o => Call::SubIr(SubIrParams { sub_ref: o.clone() }),
@@ -805,6 +847,7 @@ impl Workspace {
         self.session.run_state = RunState::Stopped;
         self.session.status = format!("stopped at {}:{} ({:?})", short_path(&s.file), s.line, s.reason);
         self.session.stopped = Some(s.clone());
+        self.stack_cursor = 0;
         let target = s.sub_ref.clone().unwrap_or(SubRef::Main);
         if self.session.current_sub.as_ref() != Some(&target) || self.session.ir.is_none() {
             self.select_sub(target, cx);
@@ -1068,13 +1111,14 @@ impl Workspace {
     /// keeps all of the file's subs).
     /// A click on a file row: a folded file unfolds and opens; an unfolded
     /// one folds (the current file stays listed, see `nav_rows`).
+    /// A click on a file name: unfold it and show the file, or fold it.
     pub(crate) fn toggle_nav_file(&mut self, path: &str, folded: bool, cx: &mut Context<Self>) {
         if folded {
-            self.nav_expanded.insert(path.to_string());
             self.open_file(path.to_string(), Some(1), cx);
         } else {
             self.nav_expanded.remove(path);
         }
+        self.nav_cursor = Some(NavKey::File(path.to_string()));
         cx.notify();
     }
 
@@ -1106,16 +1150,12 @@ impl Workspace {
             if !keep {
                 continue;
             }
-            // other files start folded: their name only, until clicked or
-            // shown; a filter lists every match regardless
-            let folded = needle.is_empty()
-                && !(f.is_main
-                    || self.nav_expanded.contains(&f.path)
-                    || self.session.current_file.as_deref() == Some(f.path.as_str()));
+            // files start folded: their name only, until shown or
+            // unfolded; a filter lists every match regardless
+            let folded = needle.is_empty() && !self.nav_expanded.contains(&f.path);
             rows.push(NavRow::File {
                 path: f.path.clone(),
                 label,
-                is_main: f.is_main,
                 folded,
             });
             if folded {
@@ -1145,12 +1185,259 @@ impl Workspace {
     /// call site, for outer frames).
     pub(crate) fn show_frame(&mut self, i: usize, cx: &mut Context<Self>) {
         let Some(f) = self.session.stack.get(i).cloned() else { return };
+        self.stack_cursor = i;
+        self.stack_scroll.scroll_to_item(i);
         if let Some(r) = f.sub_ref.clone().or_else(|| (f.depth == 0).then_some(SubRef::Main)) {
             if self.session.current_sub.as_ref() != Some(&r) {
                 self.select_sub(r, cx);
             }
         }
         self.open_file(f.file.clone(), Some(f.line), cx);
+        cx.notify();
+    }
+
+    // ------------------------------------------------------- cursor keys
+
+    /// The pane a cursor key acts on: the navigator while its filter has
+    /// the focus, none while the `perl>` line has it.
+    fn key_pane(&self, window: &Window) -> Option<Pane> {
+        if self.eval_focus.is_focused(window) {
+            None
+        } else if self.nav_filter_focus.is_focused(window) {
+            Some(Pane::Nav)
+        } else {
+            Some(self.pane)
+        }
+    }
+
+    fn cursor_up(&mut self, _: &CursorUp, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_cursor(-1, false, window, cx);
+    }
+
+    fn cursor_down(&mut self, _: &CursorDown, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_cursor(1, false, window, cx);
+    }
+
+    fn extend_up(&mut self, _: &ExtendUp, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_cursor(-1, true, window, cx);
+    }
+
+    fn extend_down(&mut self, _: &ExtendDown, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_cursor(1, true, window, cx);
+    }
+
+    fn cursor_left(&mut self, _: &CursorLeft, window: &mut Window, cx: &mut Context<Self>) {
+        match self.key_pane(window) {
+            Some(Pane::Nav) => self.nav_fold(false, cx),
+            Some(Pane::OpTree) => self.optree_fold(false, cx),
+            _ => {}
+        }
+    }
+
+    fn cursor_right(&mut self, _: &CursorRight, window: &mut Window, cx: &mut Context<Self>) {
+        match self.key_pane(window) {
+            Some(Pane::Nav) => self.nav_fold(true, cx),
+            Some(Pane::OpTree) => self.optree_fold(true, cx),
+            _ => {}
+        }
+    }
+
+    /// Move the active pane's selection by `delta` rows; `extend` grows
+    /// the source selection instead of moving it.
+    pub(crate) fn move_cursor(&mut self, delta: i64, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
+        match self.key_pane(window) {
+            Some(Pane::Stack) => self.stack_step(delta, cx),
+            Some(Pane::Nav) => self.nav_step(delta, cx),
+            Some(Pane::Source) => self.source_step(delta, extend, cx),
+            Some(Pane::OpTree) => self.optree_step(delta, cx),
+            None => {}
+        }
+    }
+
+    /// Clicking a panel makes it the one the cursor keys act on.
+    fn activate_pane(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
+        self.pane = pane;
+        if !self.focus.is_focused(window) {
+            window.focus(&self.focus);
+        }
+        cx.notify();
+    }
+
+    fn stack_step(&mut self, delta: i64, cx: &mut Context<Self>) {
+        let n = self.session.stack.len();
+        if n == 0 {
+            return;
+        }
+        let i = (self.stack_cursor as i64 + delta).clamp(0, n as i64 - 1) as usize;
+        self.show_frame(i, cx);
+    }
+
+    /// The navigator row shown as selected: where the cursor keys last
+    /// landed, else the current sub (or file).
+    pub(crate) fn nav_highlight(&self) -> Option<NavKey> {
+        if let Some(k) = &self.nav_cursor {
+            return Some(k.clone());
+        }
+        if let Some(r) = &self.session.current_sub {
+            return Some(NavKey::Sub(r.clone()));
+        }
+        self.session.current_file.clone().map(NavKey::File)
+    }
+
+    fn nav_index(rows: &[NavRow], key: &NavKey) -> Option<usize> {
+        rows.iter().position(|r| match (r, key) {
+            (NavRow::File { path, .. }, NavKey::File(p)) => path == p,
+            (NavRow::Sub { r, .. }, NavKey::Sub(k)) => r == k,
+            _ => false,
+        })
+    }
+
+    /// Land on navigator row `ix`: a sub becomes current, a file name
+    /// just takes the cursor (unfolding is `right`, showing is a click).
+    fn nav_goto(&mut self, rows: &[NavRow], ix: usize, cx: &mut Context<Self>) {
+        match &rows[ix] {
+            NavRow::File { path, .. } => self.nav_cursor = Some(NavKey::File(path.clone())),
+            NavRow::Sub { r, .. } => {
+                let r = r.clone();
+                if self.session.current_sub.as_ref() != Some(&r) {
+                    self.select_sub(r, cx);
+                } else {
+                    self.nav_cursor = None;
+                }
+            }
+        }
+        scrollbar::keep_item_visible(&self.nav_scroll, ix);
+        cx.notify();
+    }
+
+    fn nav_step(&mut self, delta: i64, cx: &mut Context<Self>) {
+        let rows = self.nav_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let last = rows.len() as i64 - 1;
+        let ix = match self.nav_highlight().and_then(|k| Self::nav_index(&rows, &k)) {
+            Some(i) => (i as i64 + delta).clamp(0, last),
+            None if delta > 0 => 0,
+            None => last,
+        };
+        self.nav_goto(&rows, ix as usize, cx);
+    }
+
+    /// `right` unfolds a file (then enters it), `left` folds it; on a sub,
+    /// `left` goes up to its file.
+    fn nav_fold(&mut self, open: bool, cx: &mut Context<Self>) {
+        let rows = self.nav_rows();
+        let Some(ix) = self.nav_highlight().and_then(|k| Self::nav_index(&rows, &k)) else { return };
+        match &rows[ix] {
+            NavRow::File { path, folded, .. } => {
+                if open && *folded {
+                    self.nav_expanded.insert(path.clone());
+                    self.nav_cursor = Some(NavKey::File(path.clone()));
+                } else if open {
+                    if matches!(rows.get(ix + 1), Some(NavRow::Sub { .. })) {
+                        self.nav_goto(&rows, ix + 1, cx);
+                    }
+                } else if !*folded {
+                    self.nav_expanded.remove(path);
+                    self.nav_cursor = Some(NavKey::File(path.clone()));
+                }
+            }
+            NavRow::Sub { .. } => {
+                if !open {
+                    if let Some(p) = rows[..ix].iter().rposition(|r| matches!(r, NavRow::File { .. })) {
+                        self.nav_goto(&rows, p, cx);
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Move the selected line (`extend`: its head only) by `delta`.
+    fn source_step(&mut self, delta: i64, extend: bool, cx: &mut Context<Self>) {
+        let Some(n) = self.session.current_source().map(|s| s.lines.len() as i64) else { return };
+        if n == 0 {
+            return;
+        }
+        let (anchor, head) = match self.session.selection {
+            Some(s) => s,
+            None => {
+                // from the stop or the selected op's line; else into the
+                // file from the end the key points away from
+                let from = self
+                    .session
+                    .stop_line_here()
+                    .or_else(|| self.session.selected_op.and_then(|id| self.session.op_line(id)))
+                    .map(|l| l as i64)
+                    .unwrap_or(if delta > 0 { 0 } else { n + 1 });
+                (from as u32, from as u32)
+            }
+        };
+        let line = (head as i64 + delta).clamp(1, n) as u32;
+        if extend {
+            self.session.selection = Some((anchor, line));
+        } else {
+            self.session.selection = Some((line, line));
+            if let Some(ir) = &self.session.ir {
+                if let Some(id) = util::first_op_on_line(&ir.node_lines, line) {
+                    self.session.selected_op = Some(id);
+                    self.reveal_selected_op();
+                }
+            }
+        }
+        self.drag_anchor = None;
+        self.context_menu = None;
+        self.sync_sub_to_selection(cx);
+        scrollbar::keep_item_visible(&self.source_scroll, line as usize - 1);
+        cx.notify();
+    }
+
+    fn optree_index(&self) -> Option<usize> {
+        let id = self.session.selected_op?;
+        self.optree_rows.iter().position(|r| r.id == id)
+    }
+
+    fn optree_goto(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let id = self.optree_rows[ix].id;
+        self.select_op(id, false, cx);
+        scrollbar::keep_item_visible(&self.optree_scroll, ix);
+    }
+
+    fn optree_step(&mut self, delta: i64, cx: &mut Context<Self>) {
+        if self.optree_rows.is_empty() {
+            return;
+        }
+        let last = self.optree_rows.len() as i64 - 1;
+        let ix = match self.optree_index() {
+            Some(i) => (i as i64 + delta).clamp(0, last),
+            None if delta > 0 => 0,
+            None => last,
+        };
+        self.optree_goto(ix as usize, cx);
+    }
+
+    /// Tree mode: `right` expands the op (then enters it), `left`
+    /// collapses it, or goes up to its parent.
+    fn optree_fold(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.optree_mode != OpTreeMode::Tree {
+            return;
+        }
+        let Some(ix) = self.optree_index() else { return };
+        let r = self.optree_rows[ix].clone();
+        if open {
+            if r.has_kids && r.collapsed {
+                self.collapsed.remove(&r.id);
+                self.rebuild_optree();
+            } else if r.has_kids {
+                self.optree_goto(ix + 1, cx);
+            }
+        } else if r.has_kids && !r.collapsed {
+            self.collapsed.insert(r.id);
+            self.rebuild_optree();
+        } else if let Some(p) = self.optree_rows[..ix].iter().rposition(|p| p.depth + 1 == r.depth) {
+            self.optree_goto(p, cx);
+        }
         cx.notify();
     }
 
@@ -1164,13 +1451,16 @@ impl Workspace {
         let (fg, muted, accent, selection_bg, border) = (t.fg, t.muted_fg, t.accent, t.selection_bg, t.border);
         let current_file = self.session.current_file.clone();
         let current_sub = self.session.current_sub.clone();
+        let cursor = self.stack_cursor;
+        let active = self.pane == Pane::Stack;
         let rows: Vec<gpui::Stateful<Div>> = self
             .session
             .stack
             .iter()
             .enumerate()
             .map(|(i, f)| {
-                let here = current_file.as_deref() == Some(f.file.as_str())
+                let here = i == cursor
+                    && current_file.as_deref() == Some(f.file.as_str())
                     && (f.sub_ref.as_ref() == current_sub.as_ref()
                         || (f.sub_ref.is_none() && current_sub == Some(SubRef::Main)));
                 let label = if i == 0 {
@@ -1211,7 +1501,11 @@ impl Workspace {
                 .border_b_1()
                 .border_color(border)
                 .text_size(px(12.))
-                .child(panel_title("Stack", muted))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|ws, _, window, cx| ws.activate_pane(Pane::Stack, window, cx)),
+                )
+                .child(panel_title("Stack", if active { accent } else { muted }))
                 .child(self.with_scrollbar(list, self.stack_scroll.clone(), window, cx)),
         )
     }
@@ -1221,8 +1515,8 @@ impl Workspace {
         let (panel_bg, fg, muted, accent, selection_bg, border, mono) =
             (t.panel_bg, t.fg, t.muted_fg, t.accent, t.selection_bg, t.border, t.mono_font.clone());
         let rows = Arc::new(self.nav_rows());
-        let current_sub = self.session.current_sub.clone();
-        let current_file = self.session.current_file.clone();
+        let highlight = self.nav_highlight();
+        let active = self.pane == Pane::Nav;
         let count = rows.len();
         let show_libs = self.session.show_libs;
         let lib_files = self.session.files.iter().filter(|f| f.kind.is_library()).count();
@@ -1232,7 +1526,7 @@ impl Workspace {
             .flex()
             .items_center()
             .justify_between()
-            .child(panel_title("Files & subs", muted))
+            .child(panel_title("Files & subs", if active { accent } else { muted }))
             .child(
                 div()
                     .id("nav-libs")
@@ -1261,6 +1555,9 @@ impl Workspace {
                 MouseButton::Left,
                 cx.listener(|ws, _, window, cx| {
                     window.focus(&ws.nav_filter_focus);
+                    ws.pane = Pane::Nav;
+                    // not the pane's handler: it would take the focus back
+                    cx.stop_propagation();
                     cx.notify();
                 }),
             )
@@ -1292,62 +1589,74 @@ impl Workspace {
             .border_r_1()
             .border_color(border)
             .children(self.render_stack(window, cx))
-            .child(header)
-            .child(filter_line)
-            .child(self.with_scrollbar(
-                uniform_list(
-                    "nav",
-                    count,
-                    cx.processor(move |_ws, range: std::ops::Range<usize>, _window, cx| {
-                        let mut out = Vec::new();
-                        for ix in range {
-                            let row = rows[ix].clone();
-                            let (label, indent, selected, is_header) = match &row {
-                                NavRow::File { path, label, folded, .. } => (
-                                    if *folded { format!("▸ {label}") } else { format!("▾ {label}") },
-                                    0.,
-                                    current_file.as_deref() == Some(path.as_str()) && current_sub.is_none(),
-                                    true,
-                                ),
-                                NavRow::Sub { r, label } => (
-                                    label.clone(),
-                                    18.,
-                                    current_sub.as_ref() == Some(r),
-                                    false,
-                                ),
-                            };
-                            let el = div()
-                                .id(ix)
-                                .w_full()
-                                .px_2()
-                                .pl(px(8. + indent))
-                                .h(px(22.))
-                                .flex()
-                                .items_center()
-                                .whitespace_nowrap()
-                                .text_color(if is_header { accent } else { fg })
-                                .when(selected, |d| d.bg(selection_bg))
-                                .hover(|d| d.bg(gpui::hsla(0., 0., 1., 0.06)))
-                                .cursor_pointer()
-                                .child(label)
-                                .on_click(cx.listener(move |ws, _, _, cx| match &row {
-                                    NavRow::File { path, folded, .. } => {
-                                        ws.toggle_nav_file(path, *folded, cx);
-                                    }
-                                    NavRow::Sub { r, .. } => ws.select_sub(r.clone(), cx),
-                                }));
-                            out.push(el);
-                        }
-                        out
-                    }),
-                )
-                .track_scroll(self.nav_scroll.clone())
-                .size_full()
-                .text_size(px(12.)),
-                nav_base,
-                window,
-                cx,
-            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|ws, _, window, cx| ws.activate_pane(Pane::Nav, window, cx)),
+                    )
+                    .child(header)
+                    .child(filter_line)
+                    .child(self.with_scrollbar(
+                        uniform_list(
+                            "nav",
+                            count,
+                            cx.processor(move |_ws, range: std::ops::Range<usize>, _window, cx| {
+                                let mut out = Vec::new();
+                                for ix in range {
+                                    let row = rows[ix].clone();
+                                    let (label, indent, selected, is_header) = match &row {
+                                        NavRow::File { path, label, folded, .. } => (
+                                            if *folded { format!("▸ {label}") } else { format!("▾ {label}") },
+                                            0.,
+                                            highlight == Some(NavKey::File(path.clone())),
+                                            true,
+                                        ),
+                                        NavRow::Sub { r, label } => (
+                                            label.clone(),
+                                            18.,
+                                            highlight == Some(NavKey::Sub(r.clone())),
+                                            false,
+                                        ),
+                                    };
+                                    let el = div()
+                                        .id(ix)
+                                        .debug_selector(move || format!("nav-{ix}"))
+                                        .w_full()
+                                        .px_2()
+                                        .pl(px(8. + indent))
+                                        .h(px(22.))
+                                        .flex()
+                                        .items_center()
+                                        .whitespace_nowrap()
+                                        .text_color(if is_header { accent } else { fg })
+                                        .when(selected, |d| d.bg(selection_bg))
+                                        .hover(|d| d.bg(gpui::hsla(0., 0., 1., 0.06)))
+                                        .cursor_pointer()
+                                        .child(label)
+                                        .on_click(cx.listener(move |ws, _, _, cx| match &row {
+                                            NavRow::File { path, folded, .. } => {
+                                                ws.toggle_nav_file(path, *folded, cx);
+                                            }
+                                            NavRow::Sub { r, .. } => ws.select_sub(r.clone(), cx),
+                                        }));
+                                    out.push(el);
+                                }
+                                out
+                            }),
+                        )
+                        .track_scroll(self.nav_scroll.clone())
+                        .size_full()
+                        .text_size(px(12.)),
+                        nav_base,
+                        window,
+                        cx,
+                    )),
+            )
     }
 
     fn render_source(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1377,11 +1686,12 @@ impl Workspace {
             None => "(no file)".into(),
         };
         let tab = self.tab_width;
+        let title_color = if self.pane == Pane::Source { t.accent } else { muted };
         let title_row = div()
             .flex()
             .items_center()
             .justify_between()
-            .child(panel_title(&title, muted))
+            .child(panel_title(&title, title_color))
             .child(
                 div()
                     .id("source-tab")
@@ -1403,6 +1713,10 @@ impl Workspace {
             .flex_1()
             .min_h_0()
             .min_w_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, _, window, cx| ws.activate_pane(Pane::Source, window, cx)),
+            )
             .child(title_row)
             .child(self.with_scrollbar(
                 uniform_list(
@@ -1537,6 +1851,7 @@ impl Workspace {
                 OpTreeMode::Exec => "exec",
             }
         );
+        let title_color = if self.pane == Pane::OpTree { accent } else { muted };
         div()
             .flex()
             .flex_col()
@@ -1545,12 +1860,16 @@ impl Workspace {
             .bg(panel_bg)
             .border_l_1()
             .border_color(border)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, _, window, cx| ws.activate_pane(Pane::OpTree, window, cx)),
+            )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(panel_title(&title, muted))
+                    .child(panel_title(&title, title_color))
                     .child(
                         div()
                             .id("optree-mode")
@@ -1691,7 +2010,7 @@ impl Workspace {
 
 #[derive(Debug, Clone)]
 pub(crate) enum NavRow {
-    File { path: String, label: String, is_main: bool, folded: bool },
+    File { path: String, label: String, folded: bool },
     Sub { r: SubRef, label: String },
 }
 
@@ -1797,6 +2116,12 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_optree))
             .on_action(cx.listener(Self::toggle_console))
             .on_action(cx.listener(Self::cycle_tab_width))
+            .on_action(cx.listener(Self::cursor_up))
+            .on_action(cx.listener(Self::cursor_down))
+            .on_action(cx.listener(Self::extend_up))
+            .on_action(cx.listener(Self::extend_down))
+            .on_action(cx.listener(Self::cursor_left))
+            .on_action(cx.listener(Self::cursor_right))
             .on_mouse_move(cx.listener(Self::on_root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
             .flex()

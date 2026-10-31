@@ -14,8 +14,9 @@ use crate::session::RunState;
 use crate::truth_table::{ColState, RowArea};
 use crate::truth_view::TruthWindow;
 use crate::workspace::{
-    ClearSelection, CloseTruthWindow, CycleIdentity, FocusEval, NavRow, OpTreeMode, OpenTruthTable,
-    RunOrContinue, StepLine, StepOver, ToggleBreakpoint, ToggleOpTreeMode, Workspace,
+    ClearSelection, CloseTruthWindow, CursorDown, CursorLeft, CursorRight, CursorUp, CycleIdentity, ExtendDown,
+    FocusEval, NavKey, NavRow, OpTreeMode, OpenTruthTable, Pane, RunOrContinue, StepLine, StepOver,
+    ToggleBreakpoint, ToggleOpTreeMode, Workspace,
 };
 
 fn workspace_root() -> PathBuf {
@@ -159,12 +160,12 @@ fn select_if_block_shows_truth_table(cx: &mut TestAppContext) {
     assert!(sub_labels(cx).len() > own_subs.len(), "{:?}", sub_labels(cx));
     cx.update(|_, cx| assert_eq!(ws.read(cx).session.current_file.as_deref(), Some(strict.as_str())));
     cx.update(|_, cx| ws.update(cx, |w, cx| w.toggle_nav_file(&strict, false, cx)));
-    assert!(sub_labels(cx).len() > own_subs.len(), "the current file stays listed");
+    assert_eq!(sub_labels(cx), own_subs, "the current file folds too");
     cx.update(|_, cx| ws.update(cx, |w, cx| w.open_file(script.clone(), Some(1), cx)));
     wait_until(cx, "the program's source again", |cx| {
         cx.update(|_, cx| ws.read(cx).session.current_file.as_deref() == Some(script.as_str()))
     });
-    assert_eq!(sub_labels(cx), own_subs, "folded again once another file is current");
+    assert_eq!(sub_labels(cx), own_subs, "still folded once another file is current");
     cx.update(|_, cx| ws.update(cx, |w, _| w.session.show_libs = false));
     cx.update(|_, cx| ws.update(cx, |w, _| w.session.nav_filter = "CLASS".into()));
     assert_eq!(sub_labels(cx), ["classify  L6"], "case-insensitive sub filter");
@@ -300,6 +301,8 @@ fn breakpoint_stop_eval_and_step(cx: &mut TestAppContext) {
             KeyBinding::new("f9", ToggleBreakpoint, Some("Workspace")),
             KeyBinding::new("ctrl-e", FocusEval, Some("Workspace")),
             KeyBinding::new("escape", ClearSelection, Some("Workspace")),
+            KeyBinding::new("up", CursorUp, Some("Workspace")),
+            KeyBinding::new("down", CursorDown, Some("Workspace")),
         ]);
     });
     // classify(1, 1) reaches the `if ($y)` block
@@ -357,6 +360,20 @@ fn breakpoint_stop_eval_and_step(cx: &mut TestAppContext) {
         assert_eq!(s.current_file.as_deref(), Some(script.as_str()));
         assert_eq!(s.stack[1].line, 26, "the call site: {:?}", s.stack);
     });
+    // the click made the stack the cursor pane: up / down walk the frames
+    cx.update(|_, cx| assert_eq!(ws.read(cx).pane, Pane::Stack));
+    cx.simulate_keystrokes("up");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let s = &ws.read(cx).session;
+        assert_eq!(s.current_sub, Some(SubRef::Named { name: "main::classify".into() }), "up: the stop frame");
+    });
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    cx.update(|_, cx| assert_eq!(ws.read(cx).session.current_sub, Some(SubRef::Main), "down: the caller"));
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    cx.update(|_, cx| assert_eq!(ws.read(cx).session.current_sub, Some(SubRef::Main), "down at the end stays"));
     let stop = cx.debug_bounds("stack-0").expect("stop frame");
     cx.simulate_click(stop.center(), Modifiers::default());
     cx.run_until_parked();
@@ -653,4 +670,160 @@ fn env_option_reaches_perl(cx: &mut TestAppContext) {
         let s = &ws.read(cx).session;
         assert!(s.console.iter().any(|(_, l)| l.as_ref() == "greeting=hi there"), "{:?}", s.console);
     });
+}
+
+/// Cursor keys move the selection of the pane last clicked: source lines
+/// (shift extends), navigator rows (left / right fold and unfold), OpTree
+/// rows (left / right collapse and expand).
+#[gpui::test]
+fn cursor_keys_move_the_selection(cx: &mut TestAppContext) {
+    // SAFETY: single-threaded test setup before the worker is spawned
+    unsafe { std::env::set_var("LOGICNAV_WORKER", worker_binary()) };
+    let script = workspace_root().join("examples/perl/guard.pl").to_string_lossy().into_owned();
+
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        Theme::install(cx);
+        cx.bind_keys([
+            KeyBinding::new("up", CursorUp, Some("Workspace")),
+            KeyBinding::new("down", CursorDown, Some("Workspace")),
+            KeyBinding::new("shift-down", ExtendDown, Some("Workspace")),
+            KeyBinding::new("left", CursorLeft, Some("Workspace")),
+            KeyBinding::new("right", CursorRight, Some("Workspace")),
+        ]);
+    });
+    let (ws, cx) = cx.add_window_view(|_, cx| Workspace::new(vec![script.clone()], cx));
+    cx.update(|window, cx| {
+        let h = ws.read(cx).focus_handle_for_test();
+        window.focus(&h);
+    });
+    wait_until(cx, "the program to load", |cx| {
+        cx.update(|_, cx| {
+            let s = &ws.read(cx).session;
+            s.current_source().is_some() && !s.subs.is_empty() && s.ir.is_some()
+        })
+    });
+    let classify = SubRef::Named { name: "main::classify".into() };
+
+    // the source pane is active at first: down selects line 1, then 2;
+    // shift-down extends to 3; up moves the head and drops the extension
+    cx.update(|_, cx| assert_eq!(ws.read(cx).pane, Pane::Source));
+    cx.simulate_keystrokes("down");
+    cx.update(|_, cx| assert_eq!(ws.read(cx).session.selection, Some((1, 1))));
+    cx.simulate_keystrokes("down");
+    cx.update(|_, cx| assert_eq!(ws.read(cx).session.selection, Some((2, 2))));
+    cx.simulate_keystrokes("shift-down");
+    cx.update(|_, cx| assert_eq!(ws.read(cx).session.selection, Some((2, 3)), "shift extends"));
+    cx.simulate_keystrokes("up");
+    cx.update(|_, cx| assert_eq!(ws.read(cx).session.selection, Some((2, 2)), "up moves from the head"));
+    // into classify (line 6): the sub follows the selection
+    for _ in 0..4 {
+        cx.simulate_keystrokes("down");
+    }
+    cx.run_until_parked();
+    wait_until(cx, "classify's IR", |cx| {
+        cx.update(|_, cx| ws.read(cx).session.ir.as_ref().is_some_and(|ir| ir.sub_ref == classify))
+    });
+    cx.update(|_, cx| {
+        let s = &ws.read(cx).session;
+        assert_eq!(s.selection, Some((6, 6)));
+        assert_eq!(s.current_sub, Some(classify.clone()));
+    });
+    // with the sub's IR in hand, the line's first op is selected too
+    cx.simulate_keystrokes("down");
+    cx.update(|_, cx| {
+        let s = &ws.read(cx).session;
+        assert_eq!(s.selection, Some((7, 7)));
+        assert_eq!(s.selected_op.and_then(|id| s.op_line(id)), Some(7), "the line's first op is selected");
+    });
+
+    // clicking the navigator makes it the pane; the current sub is its
+    // row, so down lands on the next sub
+    let nav_row = cx.debug_bounds("nav-0").expect("navigator rows are laid out");
+    let row_labels = |cx: &mut VisualTestContext| -> Vec<String> {
+        cx.update(|_, cx| {
+            ws.read(cx)
+                .nav_rows()
+                .iter()
+                .map(|r| match r {
+                    NavRow::File { label, .. } => format!("+{label}"),
+                    NavRow::Sub { label, .. } => label.clone(),
+                })
+                .collect()
+        })
+    };
+    let title_y = nav_row.top() - px(1.);
+    cx.simulate_mouse_down(point(nav_row.left() + px(40.), title_y - px(30.)), MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(point(nav_row.left() + px(40.), title_y - px(30.)), MouseButton::Left, Modifiers::default());
+    cx.update(|_, cx| assert_eq!(ws.read(cx).pane, Pane::Nav));
+    cx.update(|_, cx| assert_eq!(ws.read(cx).nav_highlight(), Some(NavKey::Sub(classify.clone()))));
+    assert_eq!(row_labels(cx)[..3], ["+guard.pl", "(main program)", "classify  L6"]);
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let w = ws.read(cx);
+        assert_eq!(w.session.current_sub, Some(SubRef::Named { name: "main::log_it".into() }), "down: the next sub");
+        assert_eq!(w.nav_highlight(), Some(NavKey::Sub(SubRef::Named { name: "main::log_it".into() })));
+    });
+    // left on a sub: up to its file; left again folds it; right unfolds;
+    // right again enters the first row
+    cx.simulate_keystrokes("left");
+    cx.update(|_, cx| {
+        let w = ws.read(cx);
+        assert_eq!(w.nav_highlight(), Some(NavKey::File(script.clone())), "left: the file's row");
+        assert_eq!(w.session.current_sub, Some(SubRef::Named { name: "main::log_it".into() }), "the sub stays shown");
+    });
+    cx.simulate_keystrokes("left");
+    assert_eq!(row_labels(cx), ["+guard.pl"], "left again: folded");
+    cx.simulate_keystrokes("down");
+    cx.update(|_, cx| assert_eq!(ws.read(cx).nav_highlight(), Some(NavKey::File(script.clone())), "nowhere to go"));
+    cx.simulate_keystrokes("right");
+    assert!(row_labels(cx).len() > 3, "right: unfolded");
+    cx.update(|_, cx| assert_eq!(ws.read(cx).nav_highlight(), Some(NavKey::File(script.clone()))));
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    cx.update(|_, cx| assert_eq!(ws.read(cx).session.current_sub, Some(SubRef::Main), "right again: the first row"));
+    wait_until(cx, "main's IR", |cx| {
+        cx.update(|_, cx| ws.read(cx).session.ir.as_ref().is_some_and(|ir| ir.sub_ref == SubRef::Main))
+    });
+
+    // the OpTree pane: down from nothing selects the first row; left
+    // collapses the root, right expands it; down enters the children
+    cx.update(|_, cx| ws.update(cx, |w, _| w.pane = Pane::OpTree));
+    cx.simulate_keystrokes("down");
+    let (root_id, total) = cx.update(|_, cx| {
+        let w = ws.read(cx);
+        assert_eq!(w.session.selected_op, Some(w.optree_rows[0].id));
+        assert!(w.optree_rows[0].has_kids);
+        (w.optree_rows[0].id, w.optree_rows.len())
+    });
+    assert!(total > 1);
+    cx.simulate_keystrokes("left");
+    cx.update(|_, cx| {
+        let w = ws.read(cx);
+        assert_eq!(w.optree_rows.len(), 1, "collapsed to the root");
+        assert_eq!(w.session.selected_op, Some(root_id));
+    });
+    cx.simulate_keystrokes("right");
+    cx.update(|_, cx| assert_eq!(ws.read(cx).optree_rows.len(), total, "expanded again"));
+    cx.simulate_keystrokes("down");
+    cx.update(|_, cx| {
+        let w = ws.read(cx);
+        assert_eq!(w.session.selected_op, Some(w.optree_rows[1].id));
+        assert_eq!(w.optree_rows[1].depth, 1);
+    });
+    cx.simulate_keystrokes("left");
+    cx.update(|_, cx| {
+        let w = ws.read(cx);
+        let r = &w.optree_rows[1];
+        if r.has_kids {
+            assert!(w.optree_rows[1].collapsed, "left collapses a parent");
+        } else {
+            assert_eq!(w.session.selected_op, Some(root_id), "left on a leaf: its parent");
+        }
+    });
+    cx.simulate_keystrokes("up");
+    cx.update(|_, cx| assert_eq!(ws.read(cx).session.selected_op, Some(root_id)));
+    cx.simulate_keystrokes("up");
+    cx.update(|_, cx| assert_eq!(ws.read(cx).session.selected_op, Some(root_id), "up at the top stays"));
 }
