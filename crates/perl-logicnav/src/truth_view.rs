@@ -53,6 +53,10 @@ pub struct TruthWindow {
     /// diagonal header, and where the mouse is (window coordinates).
     pub(crate) header_hover: Option<usize>,
     pub(crate) header_mouse: Option<gpui::Point<Pixels>>,
+    /// Cells show the condition text / `¬` text instead of T / F: forced
+    /// on or off, or (`None`) whenever the headers are written out in
+    /// full (few, short conditions).
+    pub(crate) cell_texts: Option<bool>,
     scrollbar_drag: Option<ScrollbarDrag>,
     focus: FocusHandle,
     pending: Option<Task<()>>,
@@ -94,6 +98,7 @@ impl TruthWindow {
             header_images: HashMap::new(),
             header_hover: None,
             header_mouse: None,
+            cell_texts: None,
             scrollbar_drag: None,
             focus: cx.focus_handle(),
             pending: None,
@@ -115,6 +120,17 @@ impl TruthWindow {
         // while it is being updated and cannot call back into it
         tw.await_logic(rx, window, cx);
         tw
+    }
+
+    /// Whether the cells currently spell the conditions (see `cell_texts`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn cells_as_text(&self) -> bool {
+        self.cell_texts.unwrap_or_else(|| {
+            let Some(t) = &self.truth else { return false };
+            let spec = t.spec();
+            let w: usize = t.free_cols().iter().map(|&c| col_text(&spec.conds[c]).chars().count() + 3).sum();
+            w <= MAX_HEADER_CHARS
+        })
     }
 
     /// The OS window title (ASCII only, see `main`).
@@ -430,6 +446,16 @@ fn identity_label(i: Identity) -> &'static str {
     }
 }
 
+/// A cell: `T` / `F`, or with `text` the condition and its negation.
+fn cell_text(value: bool, text: Option<&str>) -> String {
+    match (text, value) {
+        (None, true) => "T".into(),
+        (None, false) => "F".into(),
+        (Some(t), true) => t.to_string(),
+        (Some(t), false) => format!("¬{t}"),
+    }
+}
+
 fn col_text(cond: &str) -> String {
     let n = cond.chars().count();
     if n <= MAX_COL_CHARS {
@@ -617,11 +643,16 @@ impl TruthWindow {
         let free: Vec<usize> = table.free_cols().to_vec();
         let texts: Vec<String> = free.iter().map(|&c| col_text(&spec.conds[c])).collect();
         let full_width: usize = texts.iter().map(|t| t.chars().count() + 3).sum();
-        let diagonal = full_width > MAX_HEADER_CHARS;
+        // few, short conditions: headers in full and, unless told
+        // otherwise, the condition text / ¬text in the cells (which
+        // keeps the headers horizontal when forced)
+        let fits = full_width <= MAX_HEADER_CHARS;
+        let cell_texts = self.cell_texts.unwrap_or(fits);
+        let diagonal = !fits && !cell_texts;
         let widths: Vec<usize> = if diagonal {
             vec![1; free.len()]
         } else {
-            texts.iter().map(|t| t.chars().count().max(1)).collect()
+            texts.iter().map(|t| t.chars().count().max(1) + usize::from(cell_texts)).collect()
         };
         // width of one character of the table's monospace text
         let advance = {
@@ -707,6 +738,27 @@ impl TruthWindow {
                     .hover(|d| d.text_color(accent))
                     .on_click(cx.listener(|ws, _, window, cx| ws.set_identity(ws.identity.next(), window, cx)))
                     .child(format!("conds: {} (ctrl-i)", identity_label(self.identity))),
+            )
+            .child(
+                div()
+                    .id("truth-cells")
+                    .debug_selector(|| "truth-cells".into())
+                    .px_1()
+                    .rounded_sm()
+                    .bg(chip_bg)
+                    .text_color(fg)
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .hover(|d| d.text_color(accent))
+                    .on_click(cx.listener(move |tw, _, _, cx| {
+                        tw.cell_texts = Some(!cell_texts);
+                        cx.notify();
+                    }))
+                    .child(format!(
+                        "cells: {}{}",
+                        if cell_texts { "cond / ¬cond" } else { "T / F" },
+                        if self.cell_texts.is_none() { " (auto)" } else { "" }
+                    )),
             )
             .when(shrunk, |d| {
                 d.child(
@@ -961,6 +1013,7 @@ impl TruthWindow {
         let body: Div = match area {
             RowArea::Rows(n) => {
                 let widths = widths.clone();
+                let texts = texts.clone();
                 let list = uniform_list(
                     "truth-rows",
                     n,
@@ -973,7 +1026,8 @@ impl TruthWindow {
                                 .inputs(r)
                                 .iter()
                                 .zip(&widths)
-                                .map(|(v, w)| pad(if *v { "T" } else { "F" }, *w))
+                                .enumerate()
+                                .map(|(j, (v, w))| pad(&cell_text(*v, cell_texts.then(|| texts[j].as_str())), *w))
                                 .collect();
                             let cell = table.outcome(r).clone();
                             let label = table.cell_label(&cell);
@@ -1158,6 +1212,14 @@ mod tests {
         assert_eq!(diag_col_at(11. * w, base, 12, w, adv), Some(11));
         assert_eq!(diag_col_at(12. * w + 10., base, 12, w, adv), None);
         assert_eq!(diag_col_at(0., 0., 12, w, adv), None);
+    }
+
+    #[test]
+    fn cells_spell_the_condition_or_its_negation() {
+        assert_eq!(cell_text(true, None), "T");
+        assert_eq!(cell_text(false, None), "F");
+        assert_eq!(cell_text(true, Some("$x > 1")), "$x > 1");
+        assert_eq!(cell_text(false, Some("$x > 1")), "¬$x > 1");
     }
 
     #[test]

@@ -185,6 +185,7 @@ fn select_if_block_shows_truth_table(cx: &mut TestAppContext) {
         let kinds: Vec<&str> = r.range.logic.paths.iter().map(|p| p.kind.as_str()).collect();
         assert_eq!(kinds, ["return", "fallthrough"]);
         assert_eq!(t.window_title(), "Truth table: main::classify L9-11 (guard.pl)");
+        assert!(t.cells_as_text(), "one short condition: the cells spell it");
         assert_eq!(ws.read(cx).session.ir.as_ref().unwrap().sub_ref, SubRef::Named { name: "main::classify".into() });
     });
 
@@ -434,6 +435,19 @@ fn many_conds_table_shrinks(cx: &mut TestAppContext) {
         cx.update(|_, cx| tw_state.read(cx).truth.as_ref().unwrap().state(c))
     };
     assert!(tcx.debug_bounds("truth-col-0").is_none(), "no per-column cells");
+    tcx.update(|_, cx| assert!(!tw.read(cx).cells_as_text(), "twelve conditions: T / F"));
+    // the chip forces the texts, and with them the horizontal header
+    // (per-column cells; debug bounds are never forgotten, so only their
+    // appearance can be checked), and back
+    let chip = tcx.debug_bounds("truth-cells").expect("cells chip");
+    tcx.simulate_click(chip.center(), Modifiers::default());
+    tcx.run_until_parked();
+    tcx.update(|_, cx| assert_eq!(tw.read(cx).cell_texts, Some(true)));
+    assert!(tcx.debug_bounds("truth-col-0").is_some(), "forced texts: a horizontal header");
+    let chip = tcx.debug_bounds("truth-cells").expect("cells chip");
+    tcx.simulate_click(chip.center(), Modifiers::default());
+    tcx.run_until_parked();
+    tcx.update(|_, cx| assert_eq!(tw.read(cx).cell_texts, Some(false)));
     click_col0(&mut tcx);
     assert_eq!(state(&mut tcx, 0), ColState::FixedTrue);
     assert_eq!(rows(&mut tcx), RowArea::Rows(2048));
