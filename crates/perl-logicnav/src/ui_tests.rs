@@ -217,6 +217,14 @@ fn select_if_block_shows_truth_table(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("escape");
     cx.update(|_, cx| assert!(ws.read(cx).context_menu.is_none(), "escape closes the menu"));
 
+    // the source title's chip cycles the tab width 4 → 2 → 8
+    cx.update(|_, cx| assert_eq!(ws.read(cx).tab_width, 4));
+    for want in [2, 8, 4] {
+        let chip = cx.debug_bounds("source-tab").expect("tab chip");
+        cx.simulate_click(chip.center(), Modifiers::default());
+        cx.update(|_, cx| assert_eq!(ws.read(cx).tab_width, want));
+    }
+
     // the OpTree is shown by default; ctrl-t switches it to exec order; the
     // first row is the sub's start op
     cx.update(|_, cx| assert!(ws.read(cx).show_optree));

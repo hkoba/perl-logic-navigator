@@ -50,9 +50,14 @@ actions!(
         ToggleConsole,
         /// Next way of identifying conditions: strict → expr → var (in a
         /// truth-table window).
-        CycleIdentity
+        CycleIdentity,
+        /// Tab width of the source view: 8 → 4 → 2 → 8.
+        CycleTabWidth
     ]
 );
+
+/// Tab widths the source view cycles through.
+pub(crate) const TAB_WIDTHS: [usize; 3] = [8, 4, 2];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpTreeMode {
@@ -81,6 +86,8 @@ pub struct Workspace {
     pub(crate) context_menu: Option<(Point<Pixels>, u32)>,
     pub(crate) show_optree: bool,
     pub(crate) show_console: bool,
+    /// Columns per tab in the source view (see `TAB_WIDTHS`).
+    pub(crate) tab_width: usize,
     pub(crate) optree_mode: OpTreeMode,
     pub(crate) optree_rows: Arc<Vec<OpRow>>,
     collapsed: HashSet<u32>,
@@ -121,6 +128,7 @@ impl Workspace {
             context_menu: None,
             show_optree: true,
             show_console: true,
+            tab_width: 4,
             optree_mode: OpTreeMode::Tree,
             optree_rows: Arc::new(Vec::new()),
             collapsed: HashSet::new(),
@@ -284,7 +292,7 @@ impl Workspace {
                         ws.session.sources.insert(
                             file.clone(),
                             Arc::new(SourceText {
-                                lines: s.lines.iter().map(|l| SharedString::from(util::display_line(l))).collect(),
+                                lines: s.lines.iter().map(|l| SharedString::from(l.clone())).collect(),
                                 cop_lines: s.cop_lines.into_iter().collect(),
                             }),
                         );
@@ -882,6 +890,12 @@ impl Workspace {
         scrollbar::drag_up(self, cx);
     }
 
+    fn cycle_tab_width(&mut self, _: &CycleTabWidth, _: &mut Window, cx: &mut Context<Self>) {
+        let i = TAB_WIDTHS.iter().position(|w| *w == self.tab_width).unwrap_or(0);
+        self.tab_width = TAB_WIDTHS[(i + 1) % TAB_WIDTHS.len()];
+        cx.notify();
+    }
+
     fn toggle_optree(&mut self, _: &ToggleOpTree, _: &mut Window, cx: &mut Context<Self>) {
         self.show_optree = !self.show_optree;
         cx.notify();
@@ -1257,6 +1271,26 @@ impl Workspace {
             Some(f) => f.clone(),
             None => "(no file)".into(),
         };
+        let tab = self.tab_width;
+        let title_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(panel_title(&title, muted))
+            .child(
+                div()
+                    .id("source-tab")
+                    .debug_selector(|| "source-tab".into())
+                    .px_2()
+                    .mr_1()
+                    .text_size(px(11.))
+                    .text_color(muted)
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .hover(|d| d.text_color(fg))
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(CycleTabWidth), cx))
+                    .child(format!("tab: {tab}")),
+            );
         let source_base = self.source_scroll.0.borrow().base_handle.clone();
         div()
             .flex()
@@ -1264,7 +1298,7 @@ impl Workspace {
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .child(panel_title(&title, muted))
+            .child(title_row)
             .child(self.with_scrollbar(
                 uniform_list(
                     "source",
@@ -1307,7 +1341,7 @@ impl Workspace {
                             } else {
                                 ""
                             };
-                            let text = src.lines[ix].clone();
+                            let text: SharedString = util::expand_tabs(&src.lines[ix], tab).into();
                             out.push(
                                 div()
                                     .flex()
@@ -1657,6 +1691,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_truth_table))
             .on_action(cx.listener(Self::toggle_optree))
             .on_action(cx.listener(Self::toggle_console))
+            .on_action(cx.listener(Self::cycle_tab_width))
             .on_mouse_move(cx.listener(Self::on_root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
             .flex()

@@ -136,10 +136,37 @@ pub fn first_op_on_line(node_lines: &[Option<u32>], line: u32) -> Option<u32> {
 }
 
 /// Display text of a source line (tabs expanded).
-pub fn display_line(s: &str) -> String {
-    if s.contains('\t') {
-        s.replace('\t', "    ")
-    } else {
-        s.to_string()
+/// `s` with every tab expanded to the next multiple of `tab` columns.
+pub fn expand_tabs(s: &str, tab: usize) -> String {
+    if !s.contains('\t') {
+        return s.to_string();
+    }
+    let tab = tab.max(1);
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut col = 0;
+    for c in s.chars() {
+        if c == '\t' {
+            let n = tab - col % tab;
+            out.extend(std::iter::repeat_n(' ', n));
+            col += n;
+        } else {
+            out.push(c);
+            col += 1;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::expand_tabs;
+
+    #[test]
+    fn tabs_expand_to_tab_stops() {
+        assert_eq!(expand_tabs("a\tb", 4), "a   b");
+        assert_eq!(expand_tabs("abcd\tb", 4), "abcd    b");
+        assert_eq!(expand_tabs("\t\tx", 2), "    x");
+        assert_eq!(expand_tabs("ab\tc", 8), "ab      c");
+        assert_eq!(expand_tabs("no tabs", 4), "no tabs");
     }
 }
