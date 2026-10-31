@@ -6,15 +6,16 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use gpui::{KeyBinding, Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px};
+use gpui::{Entity, KeyBinding, Modifiers, MouseButton, TestAppContext, VisualTestContext, WindowHandle, point, px};
 use logicnav_protocol::{Identity, SubRef};
 
 use crate::theme::Theme;
 use crate::session::RunState;
 use crate::truth_table::{ColState, RowArea};
+use crate::truth_view::TruthWindow;
 use crate::workspace::{
-    ClearSelection, CycleIdentity, Dock, FocusEval, NavRow, OpTreeMode, RunOrContinue, StepLine, StepOver,
-    ToggleBreakpoint, ToggleOpTree, ToggleOpTreeMode, ToggleTruthDock, Workspace,
+    ClearSelection, CloseTruthWindow, CycleIdentity, FocusEval, NavRow, OpTreeMode, OpenTruthTable,
+    RunOrContinue, StepLine, StepOver, ToggleBreakpoint, ToggleOpTreeMode, Workspace,
 };
 
 fn workspace_root() -> PathBuf {
@@ -50,6 +51,28 @@ fn wait_until(cx: &mut VisualTestContext, what: &str, mut cond: impl FnMut(&mut 
     }
 }
 
+/// ctrl-shift-t: a truth-table window for the current selection; returns
+/// its handle and a test context for it, once its table has arrived.
+fn open_truth_window(
+    cx: &mut VisualTestContext,
+    ws: &Entity<Workspace>,
+) -> (Entity<TruthWindow>, WindowHandle<TruthWindow>, VisualTestContext) {
+    let before = cx.update(|_, cx| ws.read(cx).truth_windows.len());
+    cx.simulate_keystrokes("ctrl-shift-t");
+    cx.run_until_parked();
+    let handle = cx.update(|_, cx| {
+        let w = ws.read(cx);
+        assert_eq!(w.truth_windows.len(), before + 1, "a truth-table window opened");
+        *w.truth_windows.last().unwrap()
+    });
+    // the view is read through its entity: a window's own slot is empty
+    // while that window is being updated
+    let view = cx.update(|_, cx| handle.root(cx).unwrap());
+    let mut tcx = VisualTestContext::from_window(handle.into(), cx);
+    wait_until(&mut tcx, "the truth table", |cx| cx.update(|_, cx| view.read(cx).logic.is_some()));
+    (view, handle, tcx)
+}
+
 const NAV_W: f32 = 280.;
 const ROW_H: f32 = 18.;
 const TITLE_H: f32 = 22.;
@@ -72,7 +95,7 @@ fn select_if_block_shows_truth_table(cx: &mut TestAppContext) {
         Theme::install(cx);
         cx.bind_keys([
             KeyBinding::new("ctrl-t", ToggleOpTreeMode, Some("Workspace")),
-            KeyBinding::new("ctrl-o", ToggleOpTree, Some("Workspace")),
+            KeyBinding::new("ctrl-shift-t", OpenTruthTable, Some("Workspace")),
             KeyBinding::new("escape", ClearSelection, Some("Workspace")),
         ]);
     });
@@ -149,24 +172,53 @@ fn select_if_block_shows_truth_table(cx: &mut TestAppContext) {
         assert_eq!(s.current_sub, Some(SubRef::Named { name: "main::classify".into() }), "sub under the selection");
     });
 
-    // the truth table arrives after the debounce
-    cx.executor().advance_clock(Duration::from_millis(300));
-    wait_until(cx, "the truth table", |cx| cx.update(|_, cx| ws.read(cx).session.logic.is_some()));
-    cx.update(|_, cx| {
-        let s = &ws.read(cx).session;
-        let r = s.logic.as_ref().unwrap().as_ref().expect("logic result");
+    // ctrl-shift-t opens a truth-table window for the selection
+    let (tw, _th, mut tcx) = open_truth_window(cx, &ws);
+    tcx.update(|_, cx| {
+        let t = tw.read(cx);
+        assert_eq!((t.file.as_str(), t.range, t.identity), (script.as_str(), (9, 12), Identity::Strict));
+        let r = t.logic.as_ref().unwrap().as_ref().expect("logic result");
         assert_eq!(r.target, SubRef::Named { name: "main::classify".into() });
         assert_eq!(r.range.lines, (9, 11));
         assert!(r.range.snapped);
         assert_eq!(r.range.logic.conds, ["$y"]);
         let kinds: Vec<&str> = r.range.logic.paths.iter().map(|p| p.kind.as_str()).collect();
         assert_eq!(kinds, ["return", "fallthrough"]);
-        assert_eq!(s.ir.as_ref().unwrap().sub_ref, SubRef::Named { name: "main::classify".into() });
+        assert_eq!(t.window_title(), "Truth table: main::classify L9-11 (guard.pl)");
+        assert_eq!(ws.read(cx).session.ir.as_ref().unwrap().sub_ref, SubRef::Named { name: "main::classify".into() });
     });
 
-    // the OpTree is hidden by default; ctrl-o shows it and ctrl-t switches it
-    // to exec order; the first row is the sub's start op
-    cx.simulate_keystrokes("ctrl-o");
+    // right-click inside the selection: the context menu keeps the
+    // selection; "by variable" opens a second window with that identity
+    cx.simulate_mouse_down(point(x, source_line_y(10)), MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(point(x, source_line_y(10)), MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let w = ws.read(cx);
+        assert!(w.context_menu.is_some());
+        assert_eq!(w.session.selection_range(), Some((9, 12)));
+    });
+    let item = cx.debug_bounds("menu-truth-var").expect("menu item laid out");
+    cx.simulate_click(item.center(), Modifiers::default());
+    cx.run_until_parked();
+    let tw2 = cx.update(|_, cx| {
+        let w = ws.read(cx);
+        assert!(w.context_menu.is_none(), "the menu closes");
+        assert_eq!(w.truth_windows.len(), 2);
+        *w.truth_windows.last().unwrap()
+    });
+    cx.update(|_, cx| assert_eq!(tw2.root(cx).unwrap().read(cx).identity, Identity::Var));
+    // right-click outside the selection selects that line
+    cx.simulate_mouse_down(point(x, source_line_y(7)), MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(point(x, source_line_y(7)), MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| assert_eq!(ws.read(cx).session.selection_range(), Some((7, 7))));
+    cx.simulate_keystrokes("escape");
+    cx.update(|_, cx| assert!(ws.read(cx).context_menu.is_none(), "escape closes the menu"));
+
+    // the OpTree is shown by default; ctrl-t switches it to exec order; the
+    // first row is the sub's start op
+    cx.update(|_, cx| assert!(ws.read(cx).show_optree));
     cx.simulate_keystrokes("ctrl-t");
     cx.update(|_, cx| {
         let w = ws.read(cx);
@@ -195,12 +247,13 @@ fn select_if_block_shows_truth_table(cx: &mut TestAppContext) {
         assert_eq!(s.op_line(row_id), Some(row_line));
     });
 
-    // escape clears the selection and the table
+    // escape clears the selection; the windows stay
     cx.simulate_keystrokes("escape");
     cx.update(|_, cx| {
-        let s = &ws.read(cx).session;
-        assert_eq!(s.selection, None);
-        assert!(s.logic.is_none());
+        let w = ws.read(cx);
+        assert_eq!(w.session.selection, None);
+        assert_eq!(w.truth_windows.len(), 2);
+        assert!(tw2.read(cx).is_ok());
     });
 }
 
@@ -325,8 +378,9 @@ fn many_conds_table_shrinks(cx: &mut TestAppContext) {
     cx.update(|cx| {
         Theme::install(cx);
         cx.bind_keys([
-            KeyBinding::new("ctrl-shift-t", ToggleTruthDock, Some("Workspace")),
+            KeyBinding::new("ctrl-shift-t", OpenTruthTable, Some("Workspace")),
             KeyBinding::new("escape", ClearSelection, Some("Workspace")),
+            KeyBinding::new("ctrl-w", CloseTruthWindow, Some("TruthWindow")),
         ]);
     });
     let (ws, cx) = cx.add_window_view(|_, cx| Workspace::new(vec![script.clone()], cx));
@@ -341,24 +395,23 @@ fn many_conds_table_shrinks(cx: &mut TestAppContext) {
         })
     });
 
-    // select the guards (lines 7-13)
+    // select the guards (lines 7-13) and open their table
     let x = px(NAV_W + 160.);
     cx.simulate_mouse_down(point(x, source_line_y(7)), MouseButton::Left, Modifiers::default());
     cx.simulate_mouse_up(point(x, source_line_y(7)), MouseButton::Left, Modifiers::default());
     let shift = Modifiers { shift: true, ..Default::default() };
     cx.simulate_mouse_down(point(x, source_line_y(13)), MouseButton::Left, shift);
     cx.simulate_mouse_up(point(x, source_line_y(13)), MouseButton::Left, shift);
-    cx.executor().advance_clock(Duration::from_millis(300));
-    wait_until(cx, "the truth table", |cx| cx.update(|_, cx| ws.read(cx).session.logic.is_some()));
-    let ws2 = ws.clone();
+    let (tw, th, mut tcx) = open_truth_window(cx, &ws);
+    let tw_rows = tw.clone();
     let rows = move |cx: &mut VisualTestContext| -> RowArea {
-        cx.update(|_, cx| ws2.update(cx, |w, _| w.truth.as_mut().expect("table").rows()))
+        cx.update(|_, cx| tw_rows.update(cx, |t, _| t.truth.as_mut().expect("table").rows()))
     };
-    let conds = cx.update(|_, cx| ws.read(cx).truth.as_ref().unwrap().spec().conds.clone());
+    let conds = tcx.update(|_, cx| tw.read(cx).truth.as_ref().unwrap().spec().conds.clone());
     assert_eq!(conds.len(), 12, "{conds:?}");
-    assert_eq!(rows(cx), RowArea::Rows(4096));
-    assert!(cx.debug_bounds("truth-row-0").is_some(), "rows are laid out");
-    assert!(cx.debug_bounds("truth-row-4095").is_none(), "only the visible rows exist");
+    assert_eq!(rows(&mut tcx), RowArea::Rows(4096));
+    assert!(tcx.debug_bounds("truth-row-0").is_some(), "rows are laid out");
+    assert!(tcx.debug_bounds("truth-row-4095").is_none(), "only the visible rows exist");
 
     // header clicks: all → T only → F only → hidden
     let click = |cx: &mut VisualTestContext, selector: &'static str| {
@@ -376,68 +429,85 @@ fn many_conds_table_shrinks(cx: &mut TestAppContext) {
         cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
         cx.run_until_parked();
     };
-    assert!(cx.debug_bounds("truth-col-0").is_none(), "no per-column cells");
-    click_col0(cx);
-    cx.update(|_, cx| assert_eq!(ws.read(cx).truth.as_ref().unwrap().state(0), ColState::FixedTrue));
-    assert_eq!(rows(cx), RowArea::Rows(2048));
+    let tw_state = tw.clone();
+    let state = |cx: &mut VisualTestContext, c: usize| -> ColState {
+        cx.update(|_, cx| tw_state.read(cx).truth.as_ref().unwrap().state(c))
+    };
+    assert!(tcx.debug_bounds("truth-col-0").is_none(), "no per-column cells");
+    click_col0(&mut tcx);
+    assert_eq!(state(&mut tcx, 0), ColState::FixedTrue);
+    assert_eq!(rows(&mut tcx), RowArea::Rows(2048));
     // the first column is now the former second one
-    click_col0(cx);
-    cx.update(|_, cx| assert_eq!(ws.read(cx).truth.as_ref().unwrap().state(1), ColState::FixedTrue));
-    assert_eq!(rows(cx), RowArea::Rows(1024));
-    cx.update(|_, cx| {
-        ws.update(cx, |w, cx| {
-            w.truth_set_col(1, ColState::Shown, cx);
-            w.truth_set_col(0, ColState::Hidden, cx);
+    click_col0(&mut tcx);
+    assert_eq!(state(&mut tcx, 1), ColState::FixedTrue);
+    assert_eq!(rows(&mut tcx), RowArea::Rows(1024));
+    tcx.update(|_, cx| {
+        tw.update(cx, |t, cx| {
+            t.truth_set_col(1, ColState::Shown, cx);
+            t.truth_set_col(0, ColState::Hidden, cx);
         })
     });
-    assert_eq!(rows(cx), RowArea::Rows(2048));
-    cx.update(|_, cx| {
-        ws.update(cx, |w, _| {
-            let t = w.truth.as_mut().unwrap();
+    assert_eq!(rows(&mut tcx), RowArea::Rows(2048));
+    tcx.update(|_, cx| {
+        tw.update(cx, |t, _| {
+            let t = t.truth.as_mut().unwrap();
             // with `active` hidden, every row may also be "skip"
             let c = t.outcome(0).clone();
             assert!(c.is_mixed(), "{c:?}");
         })
     });
 
-    // clicking a row colours its outcome and condition lines
-    click(cx, "truth-row-0");
+    // clicking a row colours its outcome and condition lines in the main window
+    click(&mut tcx, "truth-row-0");
     cx.update(|_, cx| {
         let w = ws.read(cx);
         let h = w.session.path_highlight.as_ref().expect("highlight");
         assert!(h.outcome_lines.contains(&7), "{h:?}");
         assert!(h.cond_lines.contains(&7), "{h:?}");
-        assert!(w.truth_selected.is_some());
+        assert!(tw.read(cx).truth_selected.is_some());
     });
-    click(cx, "truth-row-0");
+    click(&mut tcx, "truth-row-0");
     cx.update(|_, cx| assert!(ws.read(cx).session.path_highlight.is_none(), "second click deselects"));
 
-    // with four columns hidden a row's outcome set lists many paths: the
+    // with eight columns hidden a row's outcome set lists many paths: the
     // selected-row band is capped and scrolls instead of growing
-    cx.update(|_, cx| {
-        ws.update(cx, |w, cx| {
-            for c in 1..=4 {
-                w.truth_set_col(c, ColState::Hidden, cx);
+    tcx.update(|_, cx| {
+        tw.update(cx, |t, cx| {
+            for c in 1..=8 {
+                t.truth_set_col(c, ColState::Hidden, cx);
             }
         })
     });
-    click(cx, "truth-row-0");
-    cx.update(|_, cx| {
-        let w = ws.read(cx);
-        assert!(w.truth_selected.is_some());
-        let max = w.truth_sel_scroll.max_offset();
+    click(&mut tcx, "truth-row-0");
+    tcx.update(|_, cx| {
+        let t = tw.read(cx);
+        assert!(t.truth_selected.is_some());
+        let max = t.truth_sel_scroll.max_offset();
         assert!(max.height > px(0.), "the band overflows and scrolls: {max:?}");
     });
-    click(cx, "truth-row-0");
 
-    // dock to the right: the table is still there
-    cx.simulate_keystrokes("ctrl-shift-t");
-    cx.update(|_, cx| assert_eq!(ws.read(cx).truth_dock, Dock::Right));
-    assert!(cx.debug_bounds("truth-row-0").is_some());
+    // a second window for the same selection, by variable
+    cx.update(|_, cx| ws.update(cx, |w, cx| w.open_truth_window(Identity::Var, cx)));
+    cx.run_until_parked();
+    let th2 = cx.update(|_, cx| {
+        let w = ws.read(cx);
+        assert_eq!(w.truth_windows.len(), 2);
+        *w.truth_windows.last().unwrap()
+    });
+    cx.update(|_, cx| assert_eq!(th2.root(cx).unwrap().read(cx).identity, Identity::Var));
+
+    // closing the first window (ctrl-w) drops its source colouring
+    tcx.simulate_keystrokes("ctrl-w");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert!(th.read(cx).is_err(), "the window is gone");
+        assert!(th2.read(cx).is_ok());
+        assert!(ws.read(cx).session.path_highlight.is_none(), "its highlight went with it");
+    });
     assert!(cx.debug_bounds("source-line-7").is_some());
 
     cx.simulate_keystrokes("escape");
-    cx.update(|_, cx| assert!(ws.read(cx).truth.is_none()));
+    cx.update(|_, cx| assert!(ws.read(cx).session.selection.is_none()));
 }
 
 /// `defined($x = a()) and $x >= 3` / `elsif (defined($x = b()) and $x < 3)`:
@@ -451,7 +521,10 @@ fn identity_modes_merge_columns(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     cx.update(|cx| {
         Theme::install(cx);
-        cx.bind_keys([KeyBinding::new("ctrl-i", CycleIdentity, Some("Workspace"))]);
+        cx.bind_keys([
+            KeyBinding::new("ctrl-shift-t", OpenTruthTable, Some("Workspace")),
+            KeyBinding::new("ctrl-i", CycleIdentity, Some("TruthWindow")),
+        ]);
     });
     let (ws, cx) = cx.add_window_view(|_, cx| Workspace::new(vec![script.clone()], cx));
     cx.update(|window, cx| {
@@ -472,29 +545,28 @@ fn identity_modes_merge_columns(cx: &mut TestAppContext) {
     let shift = Modifiers { shift: true, ..Default::default() };
     cx.simulate_mouse_down(point(x, source_line_y(12)), MouseButton::Left, shift);
     cx.simulate_mouse_up(point(x, source_line_y(12)), MouseButton::Left, shift);
-    cx.executor().advance_clock(Duration::from_millis(300));
-    wait_until(cx, "the truth table", |cx| cx.update(|_, cx| ws.read(cx).session.logic.is_some()));
-    let ws2 = ws.clone();
+    let (tw, _th, mut tcx) = open_truth_window(cx, &ws);
+    let tw_conds = tw.clone();
     let conds = move |cx: &mut VisualTestContext| -> Vec<String> {
-        cx.update(|_, cx| ws2.read(cx).truth.as_ref().map(|t| t.spec().conds.clone()).unwrap_or_default())
+        cx.update(|_, cx| tw_conds.read(cx).truth.as_ref().map(|t| t.spec().conds.clone()).unwrap_or_default())
     };
     assert_eq!(
-        conds(cx),
+        conds(&mut tcx),
         ["defined($x = source_a())", "$x >= 3", "defined($x = source_b())", "$x < 3"]
     );
-    assert!(cx.debug_bounds("truth-identity").is_some(), "the identity chip is laid out");
+    assert!(tcx.debug_bounds("truth-identity").is_some(), "the identity chip is laid out");
 
+    // ctrl-i in the window cycles the identity and rebuilds the table
     let cycle = |cx: &mut VisualTestContext, expect: &[&str]| {
         cx.simulate_keystrokes("ctrl-i");
-        cx.executor().advance_clock(Duration::from_millis(300));
         let want: Vec<String> = expect.iter().map(|s| s.to_string()).collect();
         wait_until(cx, "the table to be rebuilt", |cx| conds(cx) == want);
     };
-    cycle(cx, &["defined($x = source_a())", "$x >= 3", "defined($x = source_b())"]);
-    cx.update(|_, cx| assert_eq!(ws.read(cx).identity, Identity::Expr));
-    cycle(cx, &["defined($x)", "$x >= 3"]);
-    cycle(cx, &["defined($x = source_a())", "$x >= 3", "defined($x = source_b())", "$x < 3"]);
-    cx.update(|_, cx| assert_eq!(ws.read(cx).identity, Identity::Strict));
+    cycle(&mut tcx, &["defined($x = source_a())", "$x >= 3", "defined($x = source_b())"]);
+    tcx.update(|_, cx| assert_eq!(tw.read(cx).identity, Identity::Expr));
+    cycle(&mut tcx, &["defined($x)", "$x >= 3"]);
+    cycle(&mut tcx, &["defined($x = source_a())", "$x >= 3", "defined($x = source_b())", "$x < 3"]);
+    tcx.update(|_, cx| assert_eq!(tw.read(cx).identity, Identity::Strict));
 }
 
 /// `--env NAME=VALUE` reaches perl's %ENV through the worker.

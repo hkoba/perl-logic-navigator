@@ -7,7 +7,78 @@
 //! from the root element, so dragging keeps working when the pointer
 //! leaves the bar.
 
-use gpui::{Div, Hsla, Pixels, Point, ScrollHandle, div, point, prelude::*, px};
+use gpui::{
+    Context, Div, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollHandle, Window,
+    div, point, prelude::*, px,
+};
+
+use crate::theme::Theme;
+
+/// A view that owns the active scrollbar drag of its window.
+pub trait DragHost: 'static {
+    fn scrollbar_drag(&mut self) -> &mut Option<ScrollbarDrag>;
+}
+
+/// Wrap a scrolled element (sized `size_full`) with its scrollbar. The
+/// result must be a direct child of a flex column.
+pub fn with_scrollbar<V: DragHost>(
+    view: &mut V,
+    inner: impl IntoElement,
+    handle: ScrollHandle,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) -> Div {
+    let color = Theme::get(cx).scrollbar;
+    let active = view.scrollbar_drag().is_some();
+    // The bar is drawn from the previous layout; if this frame's layout
+    // changes the content or viewport, draw once more.
+    let before = snapshot(&handle);
+    let h2 = handle.clone();
+    cx.on_next_frame(window, move |_, _, cx| {
+        if snapshot(&h2) != before {
+            cx.notify();
+        }
+    });
+    let h = handle.clone();
+    let bar = render(&handle, color, active).map(|bar| {
+        bar.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |view, e: &MouseDownEvent, _, cx| {
+                *view.scrollbar_drag() = begin(&h, e.position);
+                cx.stop_propagation();
+                cx.notify();
+            }),
+        )
+    });
+    div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        // keep the thumb in step with wheel scrolling
+        .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
+        .child(inner)
+        .children(bar)
+}
+
+/// Feed a root mouse move to the active drag.
+pub fn drag_move<V: DragHost>(view: &mut V, e: &MouseMoveEvent, cx: &mut Context<V>) {
+    let drag = view.scrollbar_drag();
+    if let Some(d) = drag {
+        if e.pressed_button == Some(MouseButton::Left) {
+            d.update(e.position.y);
+        } else {
+            *drag = None;
+        }
+        cx.notify();
+    }
+}
+
+/// A root mouse up ends the drag.
+pub fn drag_up<V: DragHost>(view: &mut V, cx: &mut Context<V>) {
+    if view.scrollbar_drag().take().is_some() {
+        cx.notify();
+    }
+}
 
 /// Width of the strip that catches the mouse; the thumb is narrower.
 pub const TRACK_W: f32 = 12.;

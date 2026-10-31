@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui::SharedString;
-use logicnav_protocol::{FileInfo, IrResult, LogicRangeResult, StackFrame, StoppedParams, SubInfo, SubRef};
+use logicnav_protocol::{FileInfo, IrResult, StackFrame, StoppedParams, SubInfo, SubRef};
 
 use crate::worker_client::{Stream, WorkerClient};
 
@@ -72,8 +72,7 @@ pub struct Session {
     pub ir: Option<Arc<IrResult>>,
     /// Selected line range (1-based, anchor and head).
     pub selection: Option<(u32, u32)>,
-    pub logic: Option<Result<LogicRangeResult, String>>,
-    /// Lines of the selected truth-table row (see `Workspace::select_truth_row`).
+    /// Lines of the row selected in a truth-table window.
     pub path_highlight: Option<PathHighlight>,
     pub selected_op: Option<u32>,
     pub console: Vec<(Stream, SharedString)>,
@@ -105,7 +104,6 @@ impl Session {
             current_sub: None,
             ir: None,
             selection: None,
-            logic: None,
             path_highlight: None,
             selected_op: None,
             console: Vec::new(),

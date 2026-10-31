@@ -1,24 +1,241 @@
-//! The truth-table panel: a header of column chips (click to cycle
-//! shown → T only → F only → hidden), bands for the fixed and hidden
-//! conditions, and the rows as a `uniform_list` fed by [`TruthTable`], so
-//! only the visible rows are ever computed. Clicking a row colours the
-//! source lines it depends on.
+//! A truth-table window: one per analysed line range, opened from the
+//! source's context menu (or ctrl-shift-t). A header of column chips
+//! (click to cycle shown → T only → F only → hidden), bands for the fixed
+//! and hidden conditions, and the rows as a `uniform_list` fed by
+//! [`TruthTable`], so only the visible rows are ever computed. Clicking a
+//! row colours the source lines it depends on in the main window.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
 use gpui::{
-    Bounds, Context, Div, Hsla, ListHorizontalSizingBehavior, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ObjectFit, Pixels, RenderImage, ScrollStrategy, SharedString, Window,
-    anchored, canvas, deferred, div, img, point, prelude::*, px, uniform_list,
+    Bounds, Context, Div, Entity, FocusHandle, Focusable, Hsla, ListHorizontalSizingBehavior,
+    MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, RenderImage, ScrollHandle,
+    ScrollStrategy, SharedString, Task, UniformListScrollHandle, Window, anchored, canvas, deferred,
+    div, img, point, prelude::*, px, uniform_list,
 };
-use logicnav_protocol::{Identity, LogicRangeResult};
+use logicnav_protocol::{Call, Identity, LogicRangeParams, LogicRangeResult};
 
+use crate::scrollbar::{self, DragHost, ScrollbarDrag};
 use crate::session::PathHighlight;
 use crate::theme::Theme;
 use crate::truth_table::{ColState, RowArea, TruthTable};
-use crate::workspace::{Workspace, panel_title};
+use crate::worker_client;
+use crate::workspace::{ClearSelection, CloseTruthWindow, CycleIdentity, Workspace, panel_title, short_path};
+
+/// A pending answer of the worker.
+pub(crate) type LogicRx = futures::channel::oneshot::Receiver<Result<serde_json::Value, String>>;
+
+/// The view of one truth-table window.
+pub struct TruthWindow {
+    pub(crate) ws: Entity<Workspace>,
+    pub(crate) file: String,
+    /// The analysed source lines (inclusive).
+    pub(crate) range: (u32, u32),
+    /// How conditions are identified (see `Identity`).
+    pub(crate) identity: Identity,
+    pub(crate) logic: Option<Result<LogicRangeResult, String>>,
+    /// The table built from `logic`, with the user's column state.
+    pub(crate) truth: Option<TruthTable>,
+    /// The next table is built afresh instead of keeping the column states.
+    pub(crate) truth_fresh: bool,
+    /// The selected table row as an assignment (survives column changes).
+    pub(crate) truth_selected: Option<Vec<Option<bool>>>,
+    pub(crate) truth_scroll: UniformListScrollHandle,
+    /// The selected-row band under the table.
+    pub(crate) truth_sel_scroll: ScrollHandle,
+    /// Diagonal column labels (and the hovered one's band), rendered as
+    /// images keyed by scale and SVG text.
+    pub(crate) header_images: HashMap<String, Arc<RenderImage>>,
+    /// Column (index among the free columns) under the mouse in the
+    /// diagonal header, and where the mouse is (window coordinates).
+    pub(crate) header_hover: Option<usize>,
+    pub(crate) header_mouse: Option<gpui::Point<Pixels>>,
+    scrollbar_drag: Option<ScrollbarDrag>,
+    focus: FocusHandle,
+    pending: Option<Task<()>>,
+}
+
+impl DragHost for TruthWindow {
+    fn scrollbar_drag(&mut self) -> &mut Option<ScrollbarDrag> {
+        &mut self.scrollbar_drag
+    }
+}
+
+impl Focusable for TruthWindow {
+    fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl TruthWindow {
+    pub fn new(
+        ws: Entity<Workspace>,
+        file: String,
+        range: (u32, u32),
+        identity: Identity,
+        rx: Option<LogicRx>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> TruthWindow {
+        let mut tw = TruthWindow {
+            ws,
+            file,
+            range,
+            identity,
+            logic: None,
+            truth: None,
+            truth_fresh: false,
+            truth_selected: None,
+            truth_scroll: UniformListScrollHandle::new(),
+            truth_sel_scroll: ScrollHandle::new(),
+            header_images: HashMap::new(),
+            header_hover: None,
+            header_mouse: None,
+            scrollbar_drag: None,
+            focus: cx.focus_handle(),
+            pending: None,
+        };
+        // the main window drops this window's source colouring with it:
+        // on the window manager's close, on ctrl-w (`close`), and, as a
+        // backstop, when the view is released
+        let owner = cx.entity_id();
+        let ws = tw.ws.clone();
+        window.on_window_should_close(cx, move |_, cx| {
+            ws.update(cx, |ws, cx| ws.drop_path_highlight(owner, cx));
+            true
+        });
+        cx.on_release(move |tw, cx| {
+            tw.ws.update(cx, |ws, cx| ws.drop_path_highlight(owner, cx));
+        })
+        .detach();
+        // the first request was made by the workspace: this is built
+        // while it is being updated and cannot call back into it
+        tw.await_logic(rx, window, cx);
+        tw
+    }
+
+    /// The OS window title (ASCII only, see `main`).
+    pub(crate) fn window_title(&self) -> String {
+        let (lo, hi) = self.range;
+        match &self.logic {
+            Some(Ok(r)) => format!(
+                "Truth table: {} L{}-{} ({})",
+                r.target_name,
+                r.range.lines.0,
+                r.range.lines.1,
+                short_path(&self.file)
+            ),
+            _ => format!("Truth table: {} L{lo}-{hi}", short_path(&self.file)),
+        }
+    }
+
+    /// The request for this window's table (and identity).
+    pub(crate) fn params(file: &str, range: (u32, u32), identity: Identity) -> LogicRangeParams {
+        LogicRangeParams {
+            file: file.to_string(),
+            start: range.0,
+            end: range.1,
+            identity,
+        }
+    }
+
+    /// Ask the worker for the table of this window's range.
+    fn request_logic(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let params = Self::params(&self.file, self.range, self.identity);
+        let rx = self.ws.update(cx, |ws, _| ws.call(Call::LogicRange(params)));
+        self.await_logic(rx, window, cx);
+    }
+
+    /// Show the answer to a request when it arrives.
+    fn await_logic(&mut self, rx: Option<LogicRx>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(rx) = rx else {
+            self.logic = Some(Err("the worker is gone".into()));
+            return;
+        };
+        self.pending = Some(cx.spawn_in(window, async move |this, cx| {
+            let r: Result<LogicRangeResult, String> = worker_client::typed(rx).await;
+            this.update_in(cx, |tw, window, cx| {
+                tw.set_logic(r, cx);
+                window.set_window_title(&tw.window_title());
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn cycle_identity(&mut self, _: &CycleIdentity, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_identity(self.identity.next(), window, cx);
+    }
+
+    /// Change how conditions are identified and ask for the table again.
+    pub(crate) fn set_identity(&mut self, identity: Identity, window: &mut Window, cx: &mut Context<Self>) {
+        if self.identity != identity {
+            self.identity = identity;
+            self.truth_fresh = true;
+            self.request_logic(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn clear_row(&mut self, _: &ClearSelection, _: &mut Window, cx: &mut Context<Self>) {
+        self.apply_truth_highlight(None, cx);
+        cx.notify();
+    }
+
+    fn close(&mut self, _: &CloseTruthWindow, window: &mut Window, cx: &mut Context<Self>) {
+        self.push_highlight(None, None, cx);
+        window.remove_window();
+    }
+
+    /// Show `line` of this window's file in the main window.
+    fn reveal(&mut self, line: u32, cx: &mut Context<Self>) {
+        let file = self.file.clone();
+        self.ws.update(cx, |ws, cx| ws.open_file(file, Some(line), cx));
+    }
+
+    /// Colour the source lines of the selected row in the main window.
+    fn push_highlight(&mut self, hl: Option<PathHighlight>, reveal: Option<u32>, cx: &mut Context<Self>) {
+        let (owner, file) = (cx.entity_id(), self.file.clone());
+        self.ws.update(cx, |ws, cx| ws.show_path_highlight(owner, &file, hl, reveal, cx));
+    }
+
+    fn with_scrollbar(
+        &mut self,
+        inner: impl IntoElement,
+        handle: ScrollHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        scrollbar::with_scrollbar(self, inner, handle, window, cx)
+    }
+}
+
+impl Render for TruthWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = Theme::get(cx);
+        let (bg, fg, ui_font) = (t.bg, t.fg, t.ui_font.clone());
+        div()
+            .id("truth-window")
+            .key_context("TruthWindow")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(Self::cycle_identity))
+            .on_action(cx.listener(Self::clear_row))
+            .on_action(cx.listener(Self::close))
+            .on_mouse_move(cx.listener(|tw, e: &MouseMoveEvent, _, cx| scrollbar::drag_move(tw, e, cx)))
+            .on_mouse_up(MouseButton::Left, cx.listener(|tw, _, _, cx| scrollbar::drag_up(tw, cx)))
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(bg)
+            .text_color(fg)
+            .font_family(ui_font)
+            .text_size(px(13.))
+            .child(self.render_panel(window, cx))
+    }
+}
 
 /// Longest column header; longer condition texts are cut with `…`.
 const MAX_COL_CHARS: usize = 24;
@@ -228,10 +445,10 @@ fn pad(s: &str, w: usize) -> String {
     format!("{s:<w$}")
 }
 
-impl Workspace {
+impl TruthWindow {
     /// A new analysis result: rebuild the table, keeping the column state
     /// for conditions with the same text; drop the row selection.
-    pub(crate) fn set_logic(&mut self, r: Result<LogicRangeResult, String>) {
+    pub(crate) fn set_logic(&mut self, r: Result<LogicRangeResult, String>, cx: &mut Context<Self>) {
         let fresh = std::mem::take(&mut self.truth_fresh);
         self.truth = match &r {
             Ok(res) => Some(match self.truth.take() {
@@ -242,9 +459,9 @@ impl Workspace {
             }),
             Err(_) => None,
         };
-        self.session.logic = Some(r);
+        self.logic = Some(r);
         self.truth_selected = None;
-        self.session.path_highlight = None;
+        self.push_highlight(None, None, cx);
         self.truth_scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.truth_scroll
             .0
@@ -253,17 +470,11 @@ impl Workspace {
             .set_offset(point(px(0.), px(0.)));
     }
 
-    pub(crate) fn clear_logic(&mut self) {
-        self.session.logic = None;
-        self.truth = None;
-        self.truth_selected = None;
-        self.session.path_highlight = None;
-    }
 
     pub(crate) fn truth_cycle_col(&mut self, cond: usize, cx: &mut Context<Self>) {
         if let Some(t) = &mut self.truth {
             t.cycle_state(cond);
-            self.truth_relocate_selection();
+            self.truth_relocate_selection(cx);
             cx.notify();
         }
     }
@@ -272,7 +483,7 @@ impl Workspace {
     pub(crate) fn truth_set_col(&mut self, cond: usize, state: ColState, cx: &mut Context<Self>) {
         if let Some(t) = &mut self.truth {
             t.set_state(cond, state);
-            self.truth_relocate_selection();
+            self.truth_relocate_selection(cx);
             cx.notify();
         }
     }
@@ -280,19 +491,19 @@ impl Workspace {
     pub(crate) fn truth_show_all(&mut self, cx: &mut Context<Self>) {
         if let Some(t) = &mut self.truth {
             t.show_all();
-            self.truth_relocate_selection();
+            self.truth_relocate_selection(cx);
             cx.notify();
         }
     }
 
     /// After a column change, keep the selection if its assignment is
     /// still a row; otherwise drop it.
-    fn truth_relocate_selection(&mut self) {
+    fn truth_relocate_selection(&mut self, cx: &mut Context<Self>) {
         let row = match (&self.truth, &self.truth_selected) {
             (Some(t), Some(a)) => t.row_of(a),
             _ => None,
         };
-        self.apply_truth_highlight(row);
+        self.apply_truth_highlight(row, cx);
     }
 
     /// Select (or, clicked again, deselect) row `r` and colour its lines.
@@ -302,29 +513,27 @@ impl Workspace {
             .truth_selected
             .as_ref()
             .is_some_and(|a| t.row_of(a) == Some(r));
-        self.apply_truth_highlight(if same { None } else { Some(r) });
-        if let Some(h) = &self.session.path_highlight {
-            if let Some(&l) = h.outcome_lines.iter().min() {
-                self.reveal_line(l);
-            }
-        }
+        self.apply_truth_highlight(if same { None } else { Some(r) }, cx);
         cx.notify();
     }
 
-    fn apply_truth_highlight(&mut self, row: Option<u32>) {
+    fn apply_truth_highlight(&mut self, row: Option<u32>, cx: &mut Context<Self>) {
         let (Some(t), Some(r)) = (&mut self.truth, row) else {
             self.truth_selected = None;
-            self.session.path_highlight = None;
+            self.push_highlight(None, None, cx);
             return;
         };
         let h = t.highlight(r);
         self.truth_selected = Some(h.inputs.clone());
         self.truth_sel_scroll.set_offset(point(px(0.), px(0.)));
-        self.session.path_highlight = Some(PathHighlight {
+        let hl = PathHighlight {
             cond_lines: h.cond_lines.iter().copied().collect(),
             stmt_lines: h.stmt_lines.iter().copied().collect(),
             outcome_lines: h.outcome_lines.iter().map(|(_, l)| *l).collect(),
-        });
+        };
+        // the main window scrolls to the row's first outcome
+        let reveal = hl.outcome_lines.iter().min().copied();
+        self.push_highlight(Some(hl), reveal, cx);
     }
 
     /// The image of an SVG at the window's scale, cached by its text.
@@ -344,11 +553,7 @@ impl Workspace {
         Some(image)
     }
 
-    pub(crate) fn render_truth_table(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn render_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let t = Theme::get(cx);
         let (mono, fg, muted, accent, border, panel_bg) = (
             t.mono_font.clone(),
@@ -361,13 +566,12 @@ impl Workspace {
         let (sel_bg, chip_bg, mixed_fg, warn_fg) =
             (t.selection_bg, t.chip_bg, t.mixed_fg, t.breakpoint_fg);
 
-        let mut title = String::from("Truth table");
+        let mut title = format!("Truth table — {} L{}-{}", short_path(&self.file), self.range.0, self.range.1);
         let mut info: Option<String> = None;
-        match (&self.session.logic, self.session.selection_range()) {
-            (None, None) => info = Some("Select lines in the source to see their logic.".into()),
-            (None, Some(_)) => info = Some("…".into()),
-            (Some(Err(e)), _) => info = Some(e.clone()),
-            (Some(Ok(r)), _) => {
+        match &self.logic {
+            None => info = Some("…".into()),
+            Some(Err(e)) => info = Some(e.clone()),
+            Some(Ok(r)) => {
                 let rl = &r.range;
                 title = format!(
                     "Truth table — {} L{}-{}{}{}",
@@ -501,7 +705,7 @@ impl Workspace {
                     .cursor_pointer()
                     .whitespace_nowrap()
                     .hover(|d| d.text_color(accent))
-                    .on_click(cx.listener(|ws, _, _, cx| ws.set_identity(ws.identity.next(), cx)))
+                    .on_click(cx.listener(|ws, _, window, cx| ws.set_identity(ws.identity.next(), window, cx)))
                     .child(format!("conds: {} (ctrl-i)", identity_label(self.identity))),
             )
             .when(shrunk, |d| {
@@ -583,7 +787,7 @@ impl Workspace {
                     cx.listener(move |ws, e: &MouseDownEvent, _, cx| {
                         if e.modifiers.control || e.button == MouseButton::Right {
                             if let Some(l) = site_line {
-                                ws.reveal_line(l);
+                                ws.reveal(l, cx);
                                 cx.notify();
                             }
                         } else {
@@ -720,7 +924,7 @@ impl Workspace {
                             };
                             if e.modifiers.control || e.button == MouseButton::Right {
                                 if let Some(l) = line {
-                                    ws.reveal_line(l);
+                                    ws.reveal(l, cx);
                                     cx.notify();
                                 }
                             } else {
@@ -835,7 +1039,7 @@ impl Workspace {
                         .hover(|d| d.text_color(accent))
                         .on_click(cx.listener(move |ws, _, _, cx| {
                             if let Some(l) = line {
-                                ws.reveal_line(l);
+                                ws.reveal(l, cx);
                                 cx.notify();
                             }
                         }))
@@ -866,7 +1070,7 @@ impl Workspace {
                                     .cursor_pointer()
                                     .hover(|d| d.text_color(accent))
                                     .on_click(cx.listener(move |ws, _, _, cx| {
-                                        ws.reveal_line(l);
+                                        ws.reveal(l, cx);
                                         cx.notify();
                                     })),
                                 None => base,

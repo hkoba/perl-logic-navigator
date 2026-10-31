@@ -1,29 +1,28 @@
-//! The one window: navigator | source + truth table | OpTree, console and
+//! The main window: navigator | source | OpTree, console and
 //! status bar. The workspace owns the session and drives the worker.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Duration;
 
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    App, Context, CursorStyle, Div, FocusHandle, Focusable, KeyDownEvent, MouseButton,
+    App, Bounds, Context, Div, EntityId, FocusHandle, Focusable, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, ScrollStrategy,
-    SharedString, Task, UniformListScrollHandle, Window, actions, div, prelude::*, px,
-    uniform_list,
+    SharedString, Task, TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowHandle,
+    WindowOptions, actions, anchored, deferred, div, prelude::*, px, size, uniform_list,
 };
 use logicnav_protocol::{
     BreakpointParams, BreakpointResult, Call, CallSubResult, ClearBreakpointParams,
     EvalStringParams, EventKind, FileInfo, HelloParams, IrResult, LoadParams, LoadResult,
-    Identity, LogicRangeParams, LogicRangeResult, PROTOCOL_VERSION, SourceParams, SourceResult,
+    Identity, PROTOCOL_VERSION, SourceParams, SourceResult,
     StackFrame, StoppedParams, SubInfo, SubIrParams, SubRef, SubsParams,
 };
 
-use crate::scrollbar::{self, ScrollbarDrag};
-use crate::session::{Breakpoint, RunState, Session, SourceText};
+use crate::scrollbar::{self, DragHost, ScrollbarDrag};
+use crate::session::{PathHighlight, Breakpoint, RunState, Session, SourceText};
 use crate::theme::Theme;
-use crate::truth_table::TruthTable;
+use crate::truth_view::TruthWindow;
 use crate::util::{self, OpRow};
 use crate::worker_client::{self, Stream, WorkerClient, WorkerMsg};
 
@@ -43,32 +42,17 @@ actions!(
         FocusEval,
         /// Put the cursor in the navigator's filter box.
         FocusNavFilter,
-        /// Move the truth table between the bottom and the right of the source.
-        ToggleTruthDock,
+        /// Open a truth-table window for the selected lines.
+        OpenTruthTable,
+        /// Close the truth-table window the key was pressed in.
+        CloseTruthWindow,
         ToggleOpTree,
         ToggleConsole,
-        /// Next way of identifying conditions: strict → expr → var.
+        /// Next way of identifying conditions: strict → expr → var (in a
+        /// truth-table window).
         CycleIdentity
     ]
 );
-
-/// Where the truth table sits relative to the source.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Dock {
-    Bottom,
-    Right,
-}
-
-/// The sash between the source and the truth table being dragged.
-#[derive(Debug, Clone, Copy)]
-struct SashDrag {
-    start: Point<Pixels>,
-    size: Pixels,
-}
-
-const SASH_W: f32 = 6.;
-const MIN_TRUTH: f32 = 120.;
-const MIN_SOURCE: f32 = 160.;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpTreeMode {
@@ -87,43 +71,26 @@ pub struct Workspace {
     source_scroll: UniformListScrollHandle,
     nav_scroll: UniformListScrollHandle,
     optree_scroll: UniformListScrollHandle,
-    pub(crate) truth_scroll: UniformListScrollHandle,
-    /// The selected-row band under the table.
-    pub(crate) truth_sel_scroll: ScrollHandle,
     console_scroll: ScrollHandle,
-    /// The table built from `session.logic`, with the user's column state.
-    pub(crate) truth: Option<TruthTable>,
-    /// The next table is built afresh instead of keeping the column states.
-    pub(crate) truth_fresh: bool,
-    /// The selected table row as an assignment (survives column changes).
-    pub(crate) truth_selected: Option<Vec<Option<bool>>>,
-    pub(crate) truth_dock: Dock,
-    /// Diagonal column labels of the truth table (and the hovered one's
-    /// band), rendered as SVG images keyed by the SVG text.
-    pub(crate) header_images: HashMap<String, std::sync::Arc<gpui::RenderImage>>,
-    /// Column (index among the free columns) under the mouse in the
-    /// diagonal header, and where the mouse is (window coordinates).
-    pub(crate) header_hover: Option<usize>,
-    pub(crate) header_mouse: Option<gpui::Point<gpui::Pixels>>,
-    /// Height of the table when docked at the bottom.
-    truth_h: Pixels,
-    /// Width of the table when docked at the right.
-    truth_w: Pixels,
+    /// The truth-table windows opened from this one (closed ones are
+    /// pruned when the list is next used).
+    pub(crate) truth_windows: Vec<WindowHandle<TruthWindow>>,
+    /// The truth-table window whose selected row colours the source.
+    highlight_owner: Option<EntityId>,
+    /// The source's context menu: where it is, and the line it was opened on.
+    pub(crate) context_menu: Option<(Point<Pixels>, u32)>,
     pub(crate) show_optree: bool,
     pub(crate) show_console: bool,
-    /// How the truth table identifies conditions (see `Identity`).
-    pub(crate) identity: Identity,
-    sash_drag: Option<SashDrag>,
     pub(crate) optree_mode: OpTreeMode,
     pub(crate) optree_rows: Arc<Vec<OpRow>>,
     collapsed: HashSet<u32>,
     _pump: Option<Task<()>>,
-    pending_logic: Option<Task<()>>,
     pending_ir: Option<Task<()>>,
     drag_anchor: Option<u32>,
 }
 
 impl Workspace {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(perl_args: Vec<String>, cx: &mut Context<Self>) -> Workspace {
         Workspace::with_env(perl_args, Vec::new(), cx)
     }
@@ -148,27 +115,16 @@ impl Workspace {
             source_scroll: UniformListScrollHandle::new(),
             nav_scroll: UniformListScrollHandle::new(),
             optree_scroll: UniformListScrollHandle::new(),
-            truth_scroll: UniformListScrollHandle::new(),
-            truth_sel_scroll: ScrollHandle::new(),
             console_scroll: ScrollHandle::new(),
-            truth: None,
-            truth_fresh: false,
-            truth_selected: None,
-            truth_dock: Dock::Bottom,
-            header_images: HashMap::new(),
-            header_hover: None,
-            header_mouse: None,
-            truth_h: px(320.),
-            truth_w: px(460.),
-            show_optree: false,
+            truth_windows: Vec::new(),
+            highlight_owner: None,
+            context_menu: None,
+            show_optree: true,
             show_console: true,
-            identity: Identity::Strict,
-            sash_drag: None,
             optree_mode: OpTreeMode::Tree,
             optree_rows: Arc::new(Vec::new()),
             collapsed: HashSet::new(),
             _pump: None,
-            pending_logic: None,
             pending_ir: None,
             drag_anchor: None,
         };
@@ -232,7 +188,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn call(&self, call: Call) -> Option<futures::channel::oneshot::Receiver<Result<serde_json::Value, String>>> {
+    pub(crate) fn call(&self, call: Call) -> Option<futures::channel::oneshot::Receiver<Result<serde_json::Value, String>>> {
         self.session.worker.as_ref().map(|w| w.call(call))
     }
 
@@ -308,7 +264,7 @@ impl Workspace {
     pub fn open_file(&mut self, file: String, line: Option<u32>, cx: &mut Context<Self>) {
         if self.session.current_file.as_deref() != Some(file.as_str()) {
             self.session.selection = None;
-            self.clear_logic();
+            self.context_menu = None;
             self.drag_anchor = None;
         }
         self.session.current_file = Some(file.clone());
@@ -451,7 +407,20 @@ impl Workspace {
         }
         // the sub under the selection becomes current when it changes
         self.sync_sub_to_selection(cx);
-        self.request_logic(cx);
+        self.context_menu = None;
+        cx.notify();
+    }
+
+    /// Right click: select the line unless it is in the selection, and
+    /// open the context menu there.
+    fn on_source_right_click(&mut self, line: u32, e: &MouseDownEvent, cx: &mut Context<Self>) {
+        let inside = self.session.selection_range().is_some_and(|(a, b)| a <= line && line <= b);
+        if !inside {
+            self.session.selection = Some((line, line));
+            self.sync_sub_to_selection(cx);
+        }
+        self.drag_anchor = None;
+        self.context_menu = Some((e.position, line));
         cx.notify();
     }
 
@@ -463,7 +432,6 @@ impl Workspace {
         if let Some(anchor) = self.drag_anchor {
             if self.session.selection != Some((anchor, line)) {
                 self.session.selection = Some((anchor, line));
-                self.request_logic(cx);
                 cx.notify();
             }
         }
@@ -517,41 +485,170 @@ impl Workspace {
         }
     }
 
-    /// Ask the worker for the truth table of the selection, debounced.
-    fn request_logic(&mut self, cx: &mut Context<Self>) {
-        let (Some(file), Some((lo, hi))) = (self.session.current_file.clone(), self.session.selection_range()) else {
-            self.clear_logic();
-            self.pending_logic = None;
-            return;
-        };
-        self.pending_logic = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(150)).await;
-            let rx = this.update(cx, |ws, _| {
-                ws.call(Call::LogicRange(LogicRangeParams {
-                    file,
-                    start: lo,
-                    end: hi,
-                    identity: ws.identity,
-                }))
-            });
-            let Ok(Some(rx)) = rx else { return };
-            let r: Result<LogicRangeResult, String> = worker_client::typed(rx).await;
-            this.update(cx, |ws, cx| {
-                // only if the selection is still the one asked about
-                if ws.session.selection_range() == Some((lo, hi)) {
-                    ws.set_logic(r);
-                }
-                cx.notify();
-            })
-            .ok();
-        }));
-    }
-
     fn clear_selection(&mut self, _: &ClearSelection, _: &mut Window, cx: &mut Context<Self>) {
         self.session.selection = None;
-        self.clear_logic();
-        self.pending_logic = None;
+        self.context_menu = None;
         cx.notify();
+    }
+
+    // ------------------------------------------------ truth-table windows
+
+    fn open_truth_table(&mut self, _: &OpenTruthTable, _: &mut Window, cx: &mut Context<Self>) {
+        self.open_truth_window(Identity::Strict, cx);
+    }
+
+    /// Open a truth-table window for the selected lines of the current file.
+    pub(crate) fn open_truth_window(&mut self, identity: Identity, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        let (Some(file), Some(range)) = (self.session.current_file.clone(), self.session.selection_range()) else {
+            self.session.status = "select lines in the source first".into();
+            cx.notify();
+            return;
+        };
+        let ws = cx.entity();
+        let rx = self.call(Call::LogicRange(TruthWindow::params(&file, range, identity)));
+        let title = format!("Truth table: {} L{}-{}", short_path(&file), range.0, range.1);
+        let bounds = Bounds::centered(None, size(px(900.), px(520.)), cx);
+        let opened = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(title.into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            |window, cx| cx.new(|cx| TruthWindow::new(ws, file, range, identity, rx, window, cx)),
+        );
+        match opened {
+            Ok(handle) => {
+                handle
+                    .update(cx, |tw, window, cx| {
+                        window.focus(&tw.focus_handle(cx));
+                        window.activate_window();
+                    })
+                    .ok();
+                self.truth_windows.retain(|h| h.is_active(cx).is_some());
+                self.truth_windows.push(handle);
+            }
+            Err(e) => self.session.status = format!("cannot open a window: {e}"),
+        }
+        cx.notify();
+    }
+
+    /// A truth-table window (`owner`) selected a row: colour its lines,
+    /// showing `file` at `reveal` when given. `None` clears the colouring
+    /// if it is that window's.
+    pub(crate) fn show_path_highlight(
+        &mut self,
+        owner: EntityId,
+        file: &str,
+        hl: Option<PathHighlight>,
+        reveal: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        match hl {
+            Some(hl) => {
+                self.highlight_owner = Some(owner);
+                self.session.path_highlight = Some(hl);
+                if self.session.current_file.as_deref() != Some(file) {
+                    self.open_file(file.to_string(), reveal, cx);
+                } else if let Some(l) = reveal {
+                    self.reveal_line(l);
+                }
+            }
+            None => self.drop_path_highlight(owner, cx),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn drop_path_highlight(&mut self, owner: EntityId, cx: &mut Context<Self>) {
+        if self.highlight_owner == Some(owner) {
+            self.highlight_owner = None;
+            self.session.path_highlight = None;
+            cx.notify();
+        }
+    }
+
+    /// The source's context menu, drawn over everything at the mouse.
+    fn render_context_menu(&mut self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let (at, line) = self.context_menu?;
+        let t = Theme::get(cx);
+        let (fg, muted, border, bg, chip_bg, ui_font) =
+            (t.fg, t.muted_fg, t.border, t.panel_bg, t.chip_bg, t.ui_font.clone());
+        let item = |id: &'static str, label: String, enabled: bool| {
+            div()
+                .id(id)
+                .debug_selector(move || format!("menu-{id}"))
+                .px_3()
+                .py_0p5()
+                .whitespace_nowrap()
+                .text_color(if enabled { fg } else { muted })
+                .when(enabled, |d| d.cursor_pointer().hover(|d| d.bg(chip_bg)))
+                .child(label)
+        };
+        let range = self.session.selection_range().unwrap_or((line, line));
+        let lines = if range.0 == range.1 {
+            format!("L{}", range.0)
+        } else {
+            format!("L{}-{}", range.0, range.1)
+        };
+        let has_bp = self
+            .session
+            .current_file
+            .as_deref()
+            .is_some_and(|f| self.session.breakpoint_at(f, line).is_some());
+        let menu = div()
+            .id("context-menu")
+            .occlude()
+            .on_mouse_down_out(cx.listener(|ws, _, _, cx| {
+                ws.context_menu = None;
+                cx.notify();
+            }))
+            .flex()
+            .flex_col()
+            .py_1()
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .rounded_sm()
+            .shadow_md()
+            .font_family(ui_font)
+            .text_size(px(12.))
+            .child(div().px_3().py_0p5().text_color(muted).child(format!("Truth table of {lines}")))
+            .child(
+                item("truth-strict", "  strict".into(), true)
+                    .on_click(cx.listener(|ws, _, _, cx| ws.open_truth_window(Identity::Strict, cx))),
+            )
+            .child(
+                item("truth-expr", "  by expression".into(), true)
+                    .on_click(cx.listener(|ws, _, _, cx| ws.open_truth_window(Identity::Expr, cx))),
+            )
+            .child(
+                item("truth-var", "  by variable".into(), true)
+                    .on_click(cx.listener(|ws, _, _, cx| ws.open_truth_window(Identity::Var, cx))),
+            )
+            .child(div().my_1().border_t_1().border_color(border))
+            .child(
+                item(
+                    "breakpoint",
+                    if has_bp { format!("Clear breakpoint at L{line}") } else { format!("Breakpoint at L{line}") },
+                    true,
+                )
+                .on_click(cx.listener(move |ws, _, _, cx| {
+                    ws.context_menu = None;
+                    ws.toggle_breakpoint(line, cx);
+                })),
+            );
+        Some(
+            deferred(
+                anchored()
+                    .position(at)
+                    .snap_to_window_with_margin(px(4.))
+                    .child(menu),
+            )
+            .with_priority(3),
+        )
     }
 
     // ---------------------------------------------------------- debugger
@@ -768,99 +865,21 @@ impl Workspace {
 
     /// Wrap a scrolled element (sized `size_full`) with its scrollbar.
     pub(crate) fn with_scrollbar(
-        &self,
+        &mut self,
         inner: impl IntoElement,
         handle: ScrollHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let color = Theme::get(cx).scrollbar;
-        let active = self.scrollbar_drag.is_some();
-        // The bar is drawn from the previous layout; if this frame's layout
-        // changes the content or viewport, draw once more.
-        let before = scrollbar::snapshot(&handle);
-        let h2 = handle.clone();
-        cx.on_next_frame(window, move |_, _, cx| {
-            if scrollbar::snapshot(&h2) != before {
-                cx.notify();
-            }
-        });
-        let h = handle.clone();
-        let bar = scrollbar::render(&handle, color, active).map(|bar| {
-            bar.on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |ws, e: &MouseDownEvent, _, cx| {
-                    ws.scrollbar_drag = scrollbar::begin(&h, e.position);
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
-        });
-        div()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            // keep the thumb in step with wheel scrolling
-            .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
-            .child(inner)
-            .children(bar)
+        scrollbar::with_scrollbar(self, inner, handle, window, cx)
     }
 
-    fn on_root_mouse_move(&mut self, e: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(d) = &self.scrollbar_drag {
-            if e.pressed_button == Some(MouseButton::Left) {
-                d.update(e.position.y);
-            } else {
-                self.scrollbar_drag = None;
-            }
-            cx.notify();
-        }
-        if let Some(d) = self.sash_drag {
-            if e.pressed_button == Some(MouseButton::Left) {
-                let viewport = window.viewport_size();
-                match self.truth_dock {
-                    Dock::Bottom => {
-                        let max = viewport.height - px(MIN_SOURCE);
-                        self.truth_h = (d.size + d.start.y - e.position.y).clamp(px(MIN_TRUTH), max);
-                    }
-                    Dock::Right => {
-                        let max = viewport.width - px(MIN_SOURCE);
-                        self.truth_w = (d.size + d.start.x - e.position.x).clamp(px(MIN_TRUTH), max);
-                    }
-                }
-            } else {
-                self.sash_drag = None;
-            }
-            cx.notify();
-        }
+    fn on_root_mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        scrollbar::drag_move(self, e, cx);
     }
 
     fn on_root_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.scrollbar_drag.take().is_some() | self.sash_drag.take().is_some() {
-            cx.notify();
-        }
-    }
-
-    fn cycle_identity(&mut self, _: &CycleIdentity, _: &mut Window, cx: &mut Context<Self>) {
-        self.set_identity(self.identity.next(), cx);
-    }
-
-    /// Change how conditions are identified and ask for the table again.
-    pub(crate) fn set_identity(&mut self, identity: Identity, cx: &mut Context<Self>) {
-        if self.identity != identity {
-            self.identity = identity;
-            self.truth_fresh = true;
-            self.request_logic(cx);
-            cx.notify();
-        }
-    }
-
-    fn toggle_truth_dock(&mut self, _: &ToggleTruthDock, _: &mut Window, cx: &mut Context<Self>) {
-        self.truth_dock = match self.truth_dock {
-            Dock::Bottom => Dock::Right,
-            Dock::Right => Dock::Bottom,
-        };
-        cx.notify();
+        scrollbar::drag_up(self, cx);
     }
 
     fn toggle_optree(&mut self, _: &ToggleOpTree, _: &mut Window, cx: &mut Context<Self>) {
@@ -871,35 +890,6 @@ impl Workspace {
     fn toggle_console(&mut self, _: &ToggleConsole, _: &mut Window, cx: &mut Context<Self>) {
         self.show_console = !self.show_console;
         cx.notify();
-    }
-
-    /// The draggable strip between the source and the truth table.
-    fn render_sash(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = Theme::get(cx);
-        let (border, accent) = (t.border, t.accent);
-        let dock = self.truth_dock;
-        let size = match dock {
-            Dock::Bottom => self.truth_h,
-            Dock::Right => self.truth_w,
-        };
-        div()
-            .id("truth-sash")
-            .flex_shrink_0()
-            .bg(border)
-            .hover(|d| d.bg(accent))
-            .when(self.sash_drag.is_some(), |d| d.bg(accent))
-            .map(|d| match dock {
-                Dock::Bottom => d.h(px(SASH_W)).w_full().cursor(CursorStyle::ResizeUpDown),
-                Dock::Right => d.w(px(SASH_W)).h_full().cursor(CursorStyle::ResizeLeftRight),
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |ws, e: &MouseDownEvent, _, cx| {
-                    ws.sash_drag = Some(SashDrag { start: e.position, size });
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
     }
 
     /// `eval` the input line in the worker; the result goes to the console.
@@ -980,10 +970,7 @@ impl Workspace {
                 .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
                 .child(label)
         };
-        let dock_label = match self.truth_dock {
-            Dock::Bottom => "Table: below (ctrl-shift-t)",
-            Dock::Right => "Table: right (ctrl-shift-t)",
-        };
+        let has_selection = self.session.selection.is_some() && self.session.current_file.is_some();
         let stop = self.session.stopped.as_ref().map(|s| {
             let name = self
                 .session
@@ -1009,7 +996,7 @@ impl Workspace {
             .child(div().text_color(muted).child(state.label()))
             .when_some(stop, |d, s| d.child(div().text_color(accent).child(s)))
             .child(div().flex_1())
-            .child(toggle(dock_label, true, Box::new(ToggleTruthDock)))
+            .child(button("Truth table (ctrl-shift-t)", has_selection, Box::new(OpenTruthTable)))
             .child(toggle("OpTree (ctrl-o)", self.show_optree, Box::new(ToggleOpTree)))
             .child(toggle("Output (ctrl-p)", self.show_console, Box::new(ToggleConsole)))
     }
@@ -1336,6 +1323,12 @@ impl Workspace {
                                             ws.on_source_mouse_down(line, e, cx)
                                         }),
                                     )
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |ws, e: &MouseDownEvent, _, cx| {
+                                            ws.on_source_right_click(line, e, cx)
+                                        }),
+                                    )
                                     .on_mouse_move(cx.listener(move |ws, e: &MouseMoveEvent, _, cx| {
                                         ws.on_source_mouse_move(line, e, cx)
                                     }))
@@ -1565,7 +1558,7 @@ pub(crate) enum NavRow {
 
 /// Base name of a path; an eval's `(eval N)[/long/path/F.pm:L]` keeps its
 /// shape with the inner path shortened.
-fn short_path(p: &str) -> String {
+pub(crate) fn short_path(p: &str) -> String {
     if let Some(rest) = p.strip_prefix("(eval ") {
         if let Some((n, inner)) = rest.split_once('[') {
             if let Some((file, line)) = inner.strip_suffix(']').and_then(|i| i.rsplit_once(':')) {
@@ -1645,30 +1638,6 @@ impl Focusable for Workspace {
     }
 }
 
-impl Workspace {
-    /// Source and truth table, stacked or side by side.
-    fn render_center(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let (truth_h, truth_w) = (self.truth_h, self.truth_w);
-        match self.truth_dock {
-            Dock::Bottom => div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .child(self.render_source(window, cx))
-                .child(self.render_sash(cx))
-                .child(div().flex_shrink_0().h(truth_h).flex().flex_col().child(self.render_truth_table(window, cx))),
-            Dock::Right => div()
-                .flex()
-                .flex_1()
-                .min_h_0()
-                .child(self.render_source(window, cx))
-                .child(self.render_sash(cx))
-                .child(div().flex_shrink_0().w(truth_w).flex().flex_col().child(self.render_truth_table(window, cx))),
-        }
-    }
-}
-
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::get(cx);
@@ -1685,10 +1654,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_breakpoint_action))
             .on_action(cx.listener(Self::focus_eval))
             .on_action(cx.listener(Self::focus_nav_filter))
-            .on_action(cx.listener(Self::toggle_truth_dock))
+            .on_action(cx.listener(Self::open_truth_table))
             .on_action(cx.listener(Self::toggle_optree))
             .on_action(cx.listener(Self::toggle_console))
-            .on_action(cx.listener(Self::cycle_identity))
             .on_mouse_move(cx.listener(Self::on_root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
             .flex()
@@ -1711,13 +1679,20 @@ impl Render for Workspace {
                             .flex_1()
                             .min_w_0()
                             .child(self.render_toolbar(cx))
-                            .child(self.render_center(window, cx)),
+                            .child(self.render_source(window, cx)),
                     )
                     .when(self.show_optree, |d| d.child(self.render_optree(window, cx))),
             )
             .child(self.render_eval_line(window, cx))
             .when(self.show_console, |d| d.child(self.render_console(window, cx)))
             .child(self.render_status(cx))
+            .children(self.render_context_menu(cx))
+    }
+}
+
+impl DragHost for Workspace {
+    fn scrollbar_drag(&mut self) -> &mut Option<ScrollbarDrag> {
+        &mut self.scrollbar_drag
     }
 }
 

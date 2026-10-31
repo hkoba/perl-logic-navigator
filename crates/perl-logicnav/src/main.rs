@@ -24,8 +24,9 @@ use gpui::{
 };
 use theme::Theme;
 use workspace::{
-    ClearSelection, FocusEval, FocusNavFilter, Quit, RunOrContinue, StepLine, StepOver,
-    CycleIdentity, ToggleBreakpoint, ToggleConsole, ToggleOpTree, ToggleOpTreeMode, ToggleTruthDock, Workspace,
+    ClearSelection, CloseTruthWindow, CycleIdentity, FocusEval, FocusNavFilter, OpenTruthTable, Quit,
+    RunOrContinue, StepLine, StepOver, ToggleBreakpoint, ToggleConsole, ToggleOpTree, ToggleOpTreeMode,
+    Workspace,
 };
 
 /// Our own options come first: `--env NAME=VALUE` (repeatable) adds to
@@ -118,10 +119,13 @@ fn main() {
             KeyBinding::new("f9", ToggleBreakpoint, Some("Workspace")),
             KeyBinding::new("ctrl-e", FocusEval, Some("Workspace")),
             KeyBinding::new("ctrl-f", FocusNavFilter, Some("Workspace")),
-            KeyBinding::new("ctrl-shift-t", ToggleTruthDock, Some("Workspace")),
+            KeyBinding::new("ctrl-shift-t", OpenTruthTable, Some("Workspace")),
             KeyBinding::new("ctrl-o", ToggleOpTree, Some("Workspace")),
             KeyBinding::new("ctrl-p", ToggleConsole, Some("Workspace")),
-            KeyBinding::new("ctrl-i", CycleIdentity, Some("Workspace")),
+            // in a truth-table window
+            KeyBinding::new("ctrl-i", CycleIdentity, Some("TruthWindow")),
+            KeyBinding::new("escape", ClearSelection, Some("TruthWindow")),
+            KeyBinding::new("ctrl-w", CloseTruthWindow, Some("TruthWindow")),
             KeyBinding::new("ctrl-q", Quit, None),
         ]);
         cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
@@ -144,8 +148,11 @@ fn main() {
                 window.focus(&ws.focus_handle(cx));
             })
             .ok();
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
+        // closing the main window ends the session, truth-table windows
+        // and all
+        let main_id = window.window_id();
+        cx.on_window_closed(move |cx| {
+            if !cx.windows().iter().any(|w| w.window_id() == main_id) {
                 // Not directly: on X11 the platform client is still
                 // borrowed while it delivers the close, and `quit`
                 // borrows it again ("RefCell already borrowed").

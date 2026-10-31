@@ -6,10 +6,11 @@ shows, side by side:
 - the **source** of the program and of every module it compiled,
 - the **OpTree** of the sub under the cursor, in parse-tree order or in
   execution order,
-- the **truth table** of any range of source lines you select: the
-  atomic conditions inside the range as columns, and for every
-  assignment where control leaves the range (`return` / `die` /
-  fall-through / `next` / `last`) with the statements executed on the way.
+- the **truth table** of any range of source lines you select, in a
+  window of its own (as many as you like): the atomic conditions inside
+  the range as columns, and for every assignment where control leaves
+  the range (`return` / `die` / fall-through / `next` / `last`) with the
+  statements executed on the way.
 
 Built on [libperl-rs](https://github.com/hkoba/libperl-rs) and
 [LibPerlRs::Inspect](https://github.com/hkoba/perl-LibPerlRs-Inspect)
@@ -20,8 +21,8 @@ tree), with a [GPUI](https://crates.io/crates/gpui) front end.
 
 ```sh
 perl-logicnav some-program.pl args...
-# perl options go after `--`
-perl-logicnav -- -Ilib -MDevel::Cover some-program.pl args...
+# environment for perl (repeatable); perl options go after `--`
+perl-logicnav --env DEBUG=1 -- -Ilib -MDevel::Cover some-program.pl args...
 ```
 
 The program is compiled (BEGIN blocks and `use` run; the main body does
@@ -34,12 +35,26 @@ panel); the GUI talks to the worker over a control socket.
 | click a file or sub in the left panel | show it in the source view |
 | `ctrl-f`, type | filter the left panel by file name / sub name (`escape` clears, then leaves) |
 | `libs (N)` at the top of the left panel | also list files from perl's library directories (`%Config`: privlib, archlib, site, vendor); hidden by default |
-| click / shift-click / drag source lines | select a range: its truth table appears below |
+| click / shift-click / drag source lines | select a range |
+| right-click the source, or `ctrl-shift-t` | open a truth-table window for the selected lines (the menu also offers the `by expression` / `by variable` condition identity, and a breakpoint on the line) |
 | click an op in the OpTree | highlight its source line (and vice versa) |
 | `ctrl-t` | OpTree: tree order ⇄ execution order |
+| `ctrl-o`, `ctrl-p` | show / hide the OpTree, the program output |
 | double-click an op (tree mode) | collapse / expand |
-| `escape` | clear the selection |
-| `ctrl-q` | quit |
+| `escape` | clear the selection (and close the menu) |
+| `ctrl-q` | quit (closing the main window quits too) |
+
+### In a truth-table window
+
+| key / mouse | action |
+|---|---|
+| click a column header, or a chip in the `fixed:` / `hidden:` bands | cycle the condition: all rows → `T` only → `F` only → hidden (rows with the same values of the other conditions merge; the outcome cell lists what they reach) |
+| `ctrl`-click a column header | show the condition's line in the source |
+| hover a column header | the full condition text and its line |
+| click a row | colour its outcome, condition and statement lines in the source; the lines are listed under the table |
+| `conds:` chip, or `ctrl-i` | how conditions are identified: `strict` (the same value: a reassignment keeps tests apart, `defined($x = f())` ≡ a later `defined($x)`), `by expression` (reassignments ignored; an assignment is the expression as written), `by variable` (an assignment stands for its variable) |
+| `escape` | deselect the row |
+| `ctrl-w` | close the window |
 
 ### Running the program (debugger)
 
