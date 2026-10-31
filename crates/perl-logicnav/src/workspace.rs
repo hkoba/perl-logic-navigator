@@ -88,6 +88,9 @@ pub struct Workspace {
     pub(crate) show_console: bool,
     /// Columns per tab in the source view (see `TAB_WIDTHS`).
     pub(crate) tab_width: usize,
+    /// Files whose subs are listed in the navigator. Others show their
+    /// name only; the current file is always listed.
+    pub(crate) nav_expanded: HashSet<String>,
     pub(crate) optree_mode: OpTreeMode,
     pub(crate) optree_rows: Arc<Vec<OpRow>>,
     collapsed: HashSet<u32>,
@@ -129,6 +132,7 @@ impl Workspace {
             show_optree: true,
             show_console: true,
             tab_width: 4,
+            nav_expanded: HashSet::new(),
             optree_mode: OpTreeMode::Tree,
             optree_rows: Arc::new(Vec::new()),
             collapsed: HashSet::new(),
@@ -1059,6 +1063,18 @@ impl Workspace {
     /// Files and subs for the navigator: library files only when
     /// `show_libs`, and only what matches `nav_filter` (a file label match
     /// keeps all of the file's subs).
+    /// A click on a file row: a folded file unfolds and opens; an unfolded
+    /// one folds (the current file stays listed, see `nav_rows`).
+    pub(crate) fn toggle_nav_file(&mut self, path: &str, folded: bool, cx: &mut Context<Self>) {
+        if folded {
+            self.nav_expanded.insert(path.to_string());
+            self.open_file(path.to_string(), Some(1), cx);
+        } else {
+            self.nav_expanded.remove(path);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn nav_rows(&self) -> Vec<NavRow> {
         let needle = self.session.nav_filter.trim().to_lowercase();
         let matches = |s: &str| needle.is_empty() || s.to_lowercase().contains(&needle);
@@ -1087,11 +1103,21 @@ impl Workspace {
             if !keep {
                 continue;
             }
+            // other files start folded: their name only, until clicked or
+            // shown; a filter lists every match regardless
+            let folded = needle.is_empty()
+                && !(f.is_main
+                    || self.nav_expanded.contains(&f.path)
+                    || self.session.current_file.as_deref() == Some(f.path.as_str()));
             rows.push(NavRow::File {
                 path: f.path.clone(),
                 label,
                 is_main: f.is_main,
+                folded,
             });
+            if folded {
+                continue;
+            }
             if f.is_main && (file_matches || matches("(main program)")) {
                 rows.push(NavRow::Sub {
                     r: SubRef::Main,
@@ -1198,8 +1224,8 @@ impl Workspace {
                         for ix in range {
                             let row = rows[ix].clone();
                             let (label, indent, selected, is_header) = match &row {
-                                NavRow::File { path, label, is_main } => (
-                                    if *is_main { format!("▸ {label}") } else { format!("  {label}") },
+                                NavRow::File { path, label, folded, .. } => (
+                                    if *folded { format!("▸ {label}") } else { format!("▾ {label}") },
                                     0.,
                                     current_file.as_deref() == Some(path.as_str()) && current_sub.is_none(),
                                     true,
@@ -1226,8 +1252,8 @@ impl Workspace {
                                 .cursor_pointer()
                                 .child(label)
                                 .on_click(cx.listener(move |ws, _, _, cx| match &row {
-                                    NavRow::File { path, .. } => {
-                                        ws.open_file(path.clone(), Some(1), cx);
+                                    NavRow::File { path, folded, .. } => {
+                                        ws.toggle_nav_file(path, *folded, cx);
                                     }
                                     NavRow::Sub { r, .. } => ws.select_sub(r.clone(), cx),
                                 }));
@@ -1586,7 +1612,7 @@ impl Workspace {
 
 #[derive(Debug, Clone)]
 pub(crate) enum NavRow {
-    File { path: String, label: String, is_main: bool },
+    File { path: String, label: String, is_main: bool, folded: bool },
     Sub { r: SubRef, label: String },
 }
 

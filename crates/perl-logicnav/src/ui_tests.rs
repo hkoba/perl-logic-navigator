@@ -147,8 +147,24 @@ fn select_if_block_shows_truth_table(cx: &mut TestAppContext) {
         })
     };
     assert_eq!(file_labels(cx), ["guard.pl"], "only the program by default");
+    let own_subs = sub_labels(cx);
     cx.update(|_, cx| ws.update(cx, |w, _| w.session.show_libs = true));
     assert!(file_labels(cx).iter().any(|l| l == "strict.pm"), "{:?}", file_labels(cx));
+    // other files start folded: their subs appear once the file is unfolded
+    assert_eq!(sub_labels(cx), own_subs, "library files are folded");
+    let strict = cx.update(|_, cx| {
+        ws.read(cx).session.files.iter().find(|f| f.path.ends_with("/strict.pm")).unwrap().path.clone()
+    });
+    cx.update(|_, cx| ws.update(cx, |w, cx| w.toggle_nav_file(&strict, true, cx)));
+    assert!(sub_labels(cx).len() > own_subs.len(), "{:?}", sub_labels(cx));
+    cx.update(|_, cx| assert_eq!(ws.read(cx).session.current_file.as_deref(), Some(strict.as_str())));
+    cx.update(|_, cx| ws.update(cx, |w, cx| w.toggle_nav_file(&strict, false, cx)));
+    assert!(sub_labels(cx).len() > own_subs.len(), "the current file stays listed");
+    cx.update(|_, cx| ws.update(cx, |w, cx| w.open_file(script.clone(), Some(1), cx)));
+    wait_until(cx, "the program's source again", |cx| {
+        cx.update(|_, cx| ws.read(cx).session.current_file.as_deref() == Some(script.as_str()))
+    });
+    assert_eq!(sub_labels(cx), own_subs, "folded again once another file is current");
     cx.update(|_, cx| ws.update(cx, |w, _| w.session.show_libs = false));
     cx.update(|_, cx| ws.update(cx, |w, _| w.session.nav_filter = "CLASS".into()));
     assert_eq!(sub_labels(cx), ["classify  L6"], "case-insensitive sub filter");
