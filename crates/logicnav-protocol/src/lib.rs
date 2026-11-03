@@ -31,7 +31,7 @@ pub use inspect_core::passes::logic::{self, Identity, LogicSpec, RangeLogic};
 pub use inspect_core::passes::{StmtSpan, statement_tree};
 
 /// Version of this protocol, exchanged by `hello`.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// One request line.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -483,6 +483,17 @@ impl Anchor {
 /// matches (ties: the most context lines matching, then the earlier
 /// one); else the same for the first line of the text alone.
 pub fn relocate(lines: &[String], anchor: &Anchor) -> Option<u32> {
+    relocate_in(lines, anchor, false)
+}
+
+/// [`relocate`] without the first-line fallback: the whole text or
+/// nothing. For code that is generated (string evals), where a line
+/// alone tells little.
+pub fn relocate_exact(lines: &[String], anchor: &Anchor) -> Option<u32> {
+    relocate_in(lines, anchor, true)
+}
+
+fn relocate_in(lines: &[String], anchor: &Anchor, exact: bool) -> Option<u32> {
     let text: Vec<&str> = anchor.text.iter().map(|s| s.trim()).collect();
     if text.first().is_none_or(|t| t.is_empty()) {
         return None;
@@ -515,7 +526,7 @@ pub fn relocate(lines: &[String], anchor: &Anchor) -> Option<u32> {
             .min_by_key(|&i| ((i as i64 - want as i64).unsigned_abs(), usize::MAX - context(i), i))
             .map(|i| i as u32 + 1)
     };
-    best(&full).or_else(|| best(&|i| at(i) == text[0]))
+    best(&full).or_else(|| if exact { None } else { best(&|i| at(i) == text[0]) })
 }
 
 /// A breakpoint by location: see [`Call::SetBreakpointSpec`].
@@ -523,6 +534,10 @@ pub fn relocate(lines: &[String], anchor: &Anchor) -> Option<u32> {
 pub struct BreakpointSpec {
     pub key: FileKey,
     pub anchor: Anchor,
+    /// Gone once hit (the stop is reported as `resume`): a session's
+    /// saved stop, to get back to where the program was.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub once: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -704,6 +719,9 @@ pub enum StopReason {
     Step,
     /// First statement of the program (started with a step).
     Entry,
+    /// A one-shot breakpoint (`BreakpointSpec::once`): the point a
+    /// session was saved at.
+    Resume,
 }
 
 /// One frame of the call stack (result of `stack`, innermost first).
@@ -901,6 +919,8 @@ mod tests {
         assert_eq!(relocate(&edited, &a), Some(2));
         let a = Anchor::at(&orig, 2, 2).unwrap();
         assert_eq!(relocate(&edited, &a), Some(3));
+        assert_eq!(relocate_exact(&edited, &a), None, "exact: the whole text or nothing");
+        assert_eq!(relocate_exact(&orig, &a), Some(2));
     }
 
     #[test]

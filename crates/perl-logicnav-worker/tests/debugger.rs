@@ -218,21 +218,25 @@ fn pending_specs_resolve_at_load() {
     let a: BreakpointSpecResult = w.ok(Call::SetBreakpointSpec(BreakpointSpec {
         key: path(&format!("{dir}/lib/Dyn.pm")),
         anchor: anchor(7, "my $m = $n * 2;"),
+        once: false,
     }));
     assert_eq!(a.resolved, None);
     let b: BreakpointSpecResult = w.ok(Call::SetBreakpointSpec(BreakpointSpec {
         key: eval_key(32, Some("main::evsub")),
         anchor: anchor(3, "    my $w = $v + 1;"),
+        once: false,
     }));
     assert_eq!(b.resolved, None);
     let c: BreakpointSpecResult = w.ok(Call::SetBreakpointSpec(BreakpointSpec {
         key: eval_key(34, None),
         anchor: anchor(3, "$f->(4);"),
+        once: false,
     }));
     assert_eq!(c.resolved, None);
     let d: BreakpointSpecResult = w.ok(Call::SetBreakpointSpec(BreakpointSpec {
         key: path(&format!("{dir}/lib/Nope.pm")),
         anchor: anchor(1, "package Nope;"),
+        once: false,
     }));
     let list: Vec<BreakpointInfo> = w.ok(Call::Breakpoints);
     assert_eq!(list.len(), 4);
@@ -257,6 +261,7 @@ fn pending_specs_resolve_at_load() {
     let e: BreakpointSpecResult = w.ok(Call::SetBreakpointSpec(BreakpointSpec {
         key: path(&format!("{dir}/lib/../lib/Dyn.pm")),
         anchor: anchor(9, "my $m = $n * 2;"),
+        once: false,
     }));
     assert_eq!(
         e.resolved,
@@ -294,6 +299,96 @@ fn pending_specs_resolve_at_load() {
     assert_eq!(out, "loading\n10\n4\n7\n");
     let list: Vec<BreakpointInfo> = w.ok(Call::Breakpoints);
     assert_eq!(list.len(), 3, "all three placed; none pending: {list:?}");
+    w.ok::<Value>(Call::Shutdown);
+    w.child.wait().unwrap();
+}
+
+/// Two evals of the same text (one at compile time, one while running):
+/// a spec naming the sub of the second waits for it instead of landing in
+/// the first.
+#[test]
+fn eval_spec_waits_for_its_sub() {
+    let script = format!("{}/../../examples/perl/eval_subs.pl", env!("CARGO_MANIFEST_DIR"));
+    let mut w = Worker::start(&[&script]);
+    let _: HelloResult = w.ok(Call::Hello(HelloParams {
+        protocol_version: PROTOCOL_VERSION,
+    }));
+    let load: LoadResult = w.ok(Call::Load(LoadParams::default()));
+    assert_eq!(load.rc, 0);
+    let early = load
+        .files
+        .iter()
+        .find(|f| f.path.starts_with("(eval ") && f.path.ends_with(":17]"))
+        .expect("the compile-time eval");
+    let key = |sub: &str| FileKey::Eval {
+        host: script.clone(),
+        line: 17,
+        sub: Some(sub.to_string()),
+    };
+    let anchor = anchor(2, "    my ($x) = @_;");
+    // the same text is in `early`'s eval already: not good enough
+    let late: BreakpointSpecResult = w.ok(Call::SetBreakpointSpec(BreakpointSpec {
+        key: key("main::late"),
+        anchor: anchor.clone(),
+        once: false,
+    }));
+    assert_eq!(late.resolved, None);
+    let e: BreakpointSpecResult = w.ok(Call::SetBreakpointSpec(BreakpointSpec {
+        key: key("main::early"),
+        anchor,
+        once: false,
+    }));
+    assert_eq!(e.resolved.map(|l| l.file), Some(early.path.clone()));
+    w.ok::<Value>(Call::ClearBreakpoint(ClearBreakpointParams { id: e.id }));
+
+    w.ok::<Value>(Call::Run);
+    let (id, file, line) = w.resolved();
+    assert_eq!((id, line), (late.id, 2));
+    assert_ne!(file, early.path);
+    let s = w.stopped();
+    assert_eq!((s.file.as_str(), s.line), (file.as_str(), 2));
+    assert_eq!(s.sub_ref, Some(named("main::late")));
+    w.ok::<Value>(Call::Continue);
+    assert_eq!(w.exited(), 0);
+    w.ok::<Value>(Call::Shutdown);
+    w.child.wait().unwrap();
+}
+
+/// A one-shot spec (a session's saved stop) in an anonymous sub of a
+/// string eval: placed when the eval compiles, hit once as a `resume`
+/// stop, then gone.
+#[test]
+fn once_spec_stops_once_as_resume() {
+    let script = format!("{}/../../examples/perl/eval_anon.pl", env!("CARGO_MANIFEST_DIR"));
+    let mut w = Worker::start(&[&script]);
+    let _: HelloResult = w.ok(Call::Hello(HelloParams {
+        protocol_version: PROTOCOL_VERSION,
+    }));
+    let load: LoadResult = w.ok(Call::Load(LoadParams::default()));
+    assert_eq!(load.rc, 0);
+    let r: BreakpointSpecResult = w.ok(Call::SetBreakpointSpec(BreakpointSpec {
+        key: FileKey::Eval {
+            host: script.clone(),
+            line: 9,
+            sub: None,
+        },
+        anchor: anchor(3, "    my ($x) = @_;"),
+        once: true,
+    }));
+    assert_eq!(r.resolved, None);
+    w.ok::<Value>(Call::Run);
+    let (id, file, line) = w.resolved();
+    assert_eq!((id, line), (r.id, 3));
+    assert!(file.ends_with(&format!(")[{script}:9]")), "{file}");
+    let s = w.stopped();
+    assert_eq!((s.reason, s.file.as_str(), s.line), (StopReason::Resume, file.as_str(), 3));
+    assert!(matches!(s.sub_ref, Some(SubRef::Cv { .. })), "{:?}", s.sub_ref);
+    let list: Vec<BreakpointInfo> = w.ok(Call::Breakpoints);
+    assert!(list.is_empty(), "spent: {list:?}");
+    // the second handler (same code, package Beta) does not stop
+    w.ok::<Value>(Call::Continue);
+    assert_eq!(w.exited(), 0);
+    assert_eq!(w.stdout_until(|o| o.contains('\n')), "big small\n");
     w.ok::<Value>(Call::Shutdown);
     w.child.wait().unwrap();
 }

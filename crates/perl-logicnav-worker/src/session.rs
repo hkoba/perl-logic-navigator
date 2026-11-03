@@ -24,7 +24,7 @@ use logicnav_protocol::{
     ClearBreakpointParams, EventKind, FileInfo, FileKey, FileKind, HelloResult, IrResult, LoadParams,
     LoadResult, Location, LogLevel, LogicRangeParams, LogicRangeResult, PROTOCOL_VERSION, PerlInfo,
     Request, Response, SourceOrigin, SourceParams, SourceResult, StopReason, StoppedParams, SubRef,
-    SubsParams, eval_name, relocate,
+    SubsParams, eval_name, relocate, relocate_exact,
 };
 use serde_json::Value;
 
@@ -68,6 +68,8 @@ struct Breakpoint {
     op: *mut libperl_rs::OP,
     /// The spec it was placed from (`set_breakpoint_spec`), if any.
     spec: Option<BreakpointSpec>,
+    /// Removed when hit; the stop is a `Resume`.
+    once: bool,
 }
 
 /// A breakpoint whose file is not compiled yet; placed by the compile
@@ -359,7 +361,17 @@ impl Session {
         let cop = libperl_rs::PL_curcop!(perl.as_ptr()) as *const libperl_rs::OP;
         let depth = perldb::sub_depth(perl);
         let reason = if perldb::has_break_flag(cop) {
-            Some(StopReason::Breakpoint)
+            // a one-shot breakpoint is spent by its stop
+            let n = self.breakpoints.len();
+            self.breakpoints.retain(|b| !(b.once && std::ptr::eq(b.op, cop)));
+            if self.breakpoints.len() < n {
+                if !self.breakpoints.iter().any(|b| std::ptr::eq(b.op, cop)) {
+                    perldb::set_break_flag(cop as *mut libperl_rs::OP, false);
+                }
+                Some(StopReason::Resume)
+            } else {
+                Some(StopReason::Breakpoint)
+            }
         } else {
             match self.step {
                 Some(Step::Line) => Some(StopReason::Step),
@@ -444,12 +456,14 @@ impl Session {
         let (line, op) = perldb::line_cop(perl, file, line)
             .ok_or_else(|| format!("no statement at or after {file}:{line}"))?;
         perldb::set_break_flag(op, true);
+        let once = spec.as_ref().is_some_and(|s| s.once);
         self.breakpoints.push(Breakpoint {
             id,
             file: file.to_string(),
             line,
             op,
             spec,
+            once,
         });
         Ok(line)
     }
@@ -560,9 +574,10 @@ impl Session {
     }
 
     /// The line of `unit` that `spec` names, if `unit` is the spec's
-    /// file and its anchor is found there. An `Eval` spec naming a sub
-    /// that exists must find it in this unit (the same code evaluated
-    /// elsewhere is another unit).
+    /// file and its anchor is found there. In an eval the whole anchor
+    /// text must match, and a spec naming a sub wants the unit that
+    /// defines it (the same code evaluated elsewhere is another unit;
+    /// the sub does not exist until its eval has run).
     fn locate_spec(&mut self, perl: &Perl, spec: &BreakpointSpec, unit: &str) -> Option<u32> {
         if !self.key_matches_unit(&spec.key, unit) {
             return None;
@@ -572,10 +587,12 @@ impl Session {
             .skip(1)
             .map(|l| l.unwrap_or_default().trim_end_matches(['\n', '\r']).to_string())
             .collect();
-        let line = relocate(&lines, &spec.anchor)?;
-        if let FileKey::Eval { sub: Some(name), .. } = &spec.key
-            && let Some(cv) = perldb::find_cv(perl, name)
-        {
+        let FileKey::Eval { sub, .. } = &spec.key else {
+            return relocate(&lines, &spec.anchor);
+        };
+        let line = relocate_exact(&lines, &spec.anchor)?;
+        if let Some(name) = sub {
+            let cv = perldb::find_cv(perl, name)?;
             if cv.file().as_deref() != Some(unit) {
                 return None;
             }
