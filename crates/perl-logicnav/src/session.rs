@@ -2,10 +2,13 @@
 //! the workspace; the views read it during render.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::SharedString;
-use logicnav_protocol::{FileInfo, IrResult, PerlValue, StackFrame, StoppedParams, SubInfo, SubRef};
+use logicnav_protocol::{
+    BreakpointSpec, FileInfo, IrResult, PerlValue, StackFrame, StoppedParams, SubInfo, SubRef,
+};
 
 use crate::worker_client::{Stream, WorkerClient};
 
@@ -42,9 +45,28 @@ impl RunState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Breakpoint {
     pub id: u64,
+    /// For a pending one: the key's display form.
     pub file: String,
-    /// The line the worker put it on (snapped to a statement).
+    /// The line the worker put it on (snapped to a statement); for a
+    /// pending one, the line the spec was saved at.
     pub line: u32,
+    /// The saved spec it was restored from, if any.
+    pub spec: Option<BreakpointSpec>,
+    /// Not placed yet: its file is not compiled (the worker places it
+    /// when that happens).
+    pub pending: bool,
+}
+
+impl Breakpoint {
+    pub fn placed(id: u64, file: String, line: u32) -> Breakpoint {
+        Breakpoint {
+            id,
+            file,
+            line,
+            spec: None,
+            pending: false,
+        }
+    }
 }
 
 /// Source lines a selected truth-table row refers to.
@@ -110,9 +132,12 @@ impl ValueNode {
 }
 
 pub struct Session {
-    /// perl's arguments (shown in the window title).
-    #[allow(dead_code)]
+    /// perl's arguments (shown in the window title; saved in a session).
     pub perl_args: Vec<String>,
+    /// Environment added for perl (`--env`).
+    pub env: Vec<(String, String)>,
+    /// The directory the worker runs in (perl's relative paths, `$0`).
+    pub cwd: PathBuf,
     pub worker: Option<WorkerClient>,
     pub status: String,
     pub run_state: RunState,
@@ -149,6 +174,8 @@ impl Session {
     pub fn new(perl_args: Vec<String>) -> Session {
         Session {
             perl_args,
+            env: Vec::new(),
+            cwd: std::env::current_dir().unwrap_or_default(),
             worker: None,
             status: "starting worker…".into(),
             run_state: RunState::Idle,
@@ -176,7 +203,11 @@ impl Session {
     }
 
     pub fn breakpoint_at(&self, file: &str, line: u32) -> Option<&Breakpoint> {
-        self.breakpoints.iter().find(|b| b.file == file && b.line == line)
+        self.breakpoints.iter().find(|b| !b.pending && b.file == file && b.line == line)
+    }
+
+    pub fn pending_breakpoints(&self) -> usize {
+        self.breakpoints.iter().filter(|b| b.pending).count()
     }
 
     /// The stop line, if it is in the current file.

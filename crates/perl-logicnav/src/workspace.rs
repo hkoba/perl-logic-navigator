@@ -2,6 +2,7 @@
 //! status bar. The workspace owns the session and drives the worker.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::StreamExt;
@@ -13,16 +14,19 @@ use gpui::{
     WindowOptions, actions, anchored, deferred, div, prelude::*, px, size, uniform_list,
 };
 use logicnav_protocol::{
-    BreakpointParams, BreakpointResult, Call, ClearBreakpointParams, EvalResult,
-    EvalStringParams, EventKind, ExpandResult, ExpandValueParams, FileInfo, HelloParams, IrResult, LoadParams,
-    LoadResult, Identity, PROTOCOL_VERSION, ReleaseValuesParams, SourceParams, SourceResult,
+    BreakpointParams, BreakpointResult, BreakpointSpec, BreakpointSpecResult, Call, ClearBreakpointParams,
+    EvalResult, EvalStringParams, EventKind, ExpandResult, ExpandValueParams, FileInfo, HelloParams, IrResult,
+    LoadParams, LoadResult, Identity, PROTOCOL_VERSION, ReleaseValuesParams, SourceParams, SourceResult,
     StackFrame, StoppedParams, SubInfo, SubIrParams, SubRef, SubsParams,
 };
 
 use crate::scrollbar::{self, DragHost, ScrollbarDrag};
 use crate::session::{PathHighlight, Breakpoint, NodeState, RunState, Session, SourceText, ValueNode};
+use crate::session_file::{self, SavedTruth, SessionDoc, TruthSnapshot};
+use crate::settings::{Settings, WindowRect};
 use crate::theme::Theme;
-use crate::truth_view::TruthWindow;
+use crate::truth_table::CellStyle;
+use crate::truth_view::{TruthRestore, TruthWindow};
 use crate::util::{self, ConsoleRow, OpRow, RowClick, RowKind};
 use crate::worker_client::{self, Stream, WorkerClient, WorkerMsg};
 
@@ -53,6 +57,8 @@ actions!(
         CycleIdentity,
         /// Tab width of the source view: 8 → 4 → 2 → 8.
         CycleTabWidth,
+        /// Write the session file (`<script>.logicnav.json`).
+        SaveSession,
         /// Move the selection of the active pane (stack, navigator,
         /// source, OpTree) up / down one row.
         CursorUp,
@@ -141,19 +147,70 @@ pub struct Workspace {
     _pump: Option<Task<()>>,
     pending_ir: Option<Task<()>>,
     drag_anchor: Option<u32>,
+    /// The global settings and where they are written (None: nowhere,
+    /// as in tests).
+    pub(crate) settings: Settings,
+    settings_path: Option<PathBuf>,
+    /// The session file this workspace was started from (and saves to).
+    pub(crate) session_path: Option<PathBuf>,
+    /// A session to restore once the program is loaded.
+    restore: Option<SessionDoc>,
+    /// Saved truth tables whose file is not loaded (or found) yet; tried
+    /// again whenever the file list changes.
+    pub(crate) pending_truths: Vec<SavedTruth>,
+    truth_restoring: bool,
+    /// The file list changed while a retry was running: run another.
+    truth_retry_wanted: bool,
+}
+
+/// What a workspace starts from.
+pub struct Launch {
+    pub perl_args: Vec<String>,
+    /// Added to the environment perl runs in (`--env K=V`).
+    pub env: Vec<(String, String)>,
+    /// The worker's working directory (a session's); None: ours.
+    pub cwd: Option<PathBuf>,
+    /// A session file and its contents, to restore.
+    pub session: Option<(PathBuf, SessionDoc)>,
+    pub settings: Settings,
+    pub settings_path: Option<PathBuf>,
+}
+
+impl Launch {
+    pub fn new(perl_args: Vec<String>) -> Launch {
+        Launch {
+            perl_args,
+            env: Vec::new(),
+            cwd: None,
+            session: None,
+            settings: Settings::default(),
+            settings_path: None,
+        }
+    }
 }
 
 impl Workspace {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(perl_args: Vec<String>, cx: &mut Context<Self>) -> Workspace {
-        Workspace::with_env(perl_args, Vec::new(), cx)
+        Workspace::launch(Launch::new(perl_args), cx)
     }
 
     /// `env` is added to the environment perl runs in (`--env K=V`).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn with_env(perl_args: Vec<String>, env: Vec<(String, String)>, cx: &mut Context<Self>) -> Workspace {
+        Workspace::launch(Launch { env, ..Launch::new(perl_args) }, cx)
+    }
+
+    pub fn launch(l: Launch, cx: &mut Context<Self>) -> Workspace {
+        let Launch { perl_args, env, cwd, session: saved, settings, settings_path } = l;
         let (tx, rx) = mpsc::unbounded::<WorkerMsg>();
         let mut session = Session::new(perl_args.clone());
-        match WorkerClient::spawn(&perl_args, &env, tx) {
+        session.env = env.clone();
+        if let Some(d) = &cwd {
+            session.cwd = d.clone();
+        }
+        session.show_libs = settings.show_libs;
+        match WorkerClient::spawn(&perl_args, &env, cwd.as_deref(), tx) {
             Ok(w) => session.worker = Some(w),
             Err(e) => {
                 session.status = format!("cannot start worker: {e}");
@@ -173,7 +230,7 @@ impl Workspace {
             console_scroll: UniformListScrollHandle::new(),
             console_rows: Arc::new(Vec::new()),
             console_rows_gen: None,
-            console_h: px(160.),
+            console_h: px(settings.console_h),
             console_sash: None,
             truth_windows: Vec::new(),
             highlight_owner: None,
@@ -181,9 +238,9 @@ impl Workspace {
             pane: Pane::Source,
             nav_cursor: None,
             stack_cursor: 0,
-            show_optree: true,
-            show_console: true,
-            tab_width: 4,
+            show_optree: settings.show_optree,
+            show_console: settings.show_console,
+            tab_width: settings.tab_width,
             nav_expanded: HashSet::new(),
             optree_mode: OpTreeMode::Tree,
             optree_rows: Arc::new(Vec::new()),
@@ -191,6 +248,13 @@ impl Workspace {
             _pump: None,
             pending_ir: None,
             drag_anchor: None,
+            session_path: saved.as_ref().map(|(p, _)| p.clone()),
+            restore: saved.map(|(_, doc)| doc),
+            settings,
+            settings_path,
+            pending_truths: Vec::new(),
+            truth_restoring: false,
+            truth_retry_wanted: false,
         };
         ws._pump = Some(cx.spawn(async move |this, cx| {
             let mut rx = rx;
@@ -223,6 +287,15 @@ impl Workspace {
                 self.session.stopped = None;
                 self.session.stack.clear();
                 self.session.status = format!("program exited with {code}");
+                self.retry_pending_truths(cx);
+            }
+            WorkerMsg::Event(EventKind::BreakpointResolved { id, file, line }) => {
+                if let Some(b) = self.session.breakpoints.iter_mut().find(|b| b.id == id) {
+                    b.file = file.clone();
+                    b.line = line;
+                    b.pending = false;
+                }
+                self.session.status = format!("breakpoint placed at {}:{line}", short_path(&file));
             }
             WorkerMsg::Event(EventKind::NewSubs { added, removed }) => {
                 let names: Vec<String> = added.iter().map(|s| format!("{}::{}", s.package, s.name)).collect();
@@ -292,6 +365,9 @@ impl Workspace {
                             ws.refresh_subs(cx);
                             ws.select_sub(SubRef::Main, cx);
                         }
+                        if let Some(doc) = ws.restore.take() {
+                            ws.restore_session(doc, cx);
+                        }
                     }
                     Ok(l) => {
                         ws.session.status = format!("compile failed (perl_parse rc={})", l.rc);
@@ -345,13 +421,7 @@ impl Workspace {
             this.update(cx, |ws, cx| {
                 match src {
                     Ok(s) => {
-                        ws.session.sources.insert(
-                            file.clone(),
-                            Arc::new(SourceText {
-                                lines: s.lines.iter().map(|l| SharedString::from(l.clone())).collect(),
-                                cop_lines: s.cop_lines.into_iter().collect(),
-                            }),
-                        );
+                        ws.store_source(s);
                         if let Some(l) = line {
                             ws.reveal_line(l);
                         }
@@ -571,10 +641,25 @@ impl Workspace {
             cx.notify();
             return;
         };
+        let restore = TruthRestore::defaults(&self.settings);
+        self.open_truth_at(file, range, identity, restore, None, cx);
+    }
+
+    /// Open a truth-table window for `range` of `file`, shown as `restore`
+    /// says, at `bounds` (or centred).
+    fn open_truth_at(
+        &mut self,
+        file: String,
+        range: (u32, u32),
+        identity: Identity,
+        restore: TruthRestore,
+        bounds: Option<Bounds<Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
         let ws = cx.entity();
         let rx = self.call(Call::LogicRange(TruthWindow::params(&file, range, identity)));
         let title = format!("Truth table: {} L{}-{}", short_path(&file), range.0, range.1);
-        let bounds = Bounds::centered(None, size(px(900.), px(520.)), cx);
+        let bounds = bounds.unwrap_or_else(|| Bounds::centered(None, size(px(900.), px(520.)), cx));
         let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -584,7 +669,7 @@ impl Workspace {
                 }),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| TruthWindow::new(ws, file, range, identity, rx, window, cx)),
+            |window, cx| cx.new(|cx| TruthWindow::new(ws, file, range, identity, rx, restore, window, cx)),
         );
         match opened {
             Ok(handle) => {
@@ -726,10 +811,268 @@ impl Workspace {
             this.update(cx, |ws, cx| {
                 if let Ok(f) = files {
                     ws.session.files = f;
+                    ws.retry_pending_truths(cx);
                 }
                 cx.notify();
             })
             .ok();
+        })
+        .detach();
+    }
+
+    /// Keep a fetched source.
+    fn store_source(&mut self, s: SourceResult) {
+        self.session.sources.insert(
+            s.file,
+            Arc::new(SourceText {
+                lines: s.lines.into_iter().map(SharedString::from).collect(),
+                cop_lines: s.cop_lines.into_iter().collect(),
+            }),
+        );
+    }
+
+    // ------------------------------------------------------------ sessions
+
+    /// Set up what a session file saved: breakpoints by spec (the worker
+    /// places them now or when their file is compiled) and truth-table
+    /// windows (opened when their file and range are found).
+    fn restore_session(&mut self, doc: SessionDoc, cx: &mut Context<Self>) {
+        for spec in doc.breakpoints {
+            self.restore_breakpoint(spec, cx);
+        }
+        self.pending_truths = doc.truth_tables;
+        self.retry_pending_truths(cx);
+        if let Some(path) = self.session_path.clone() {
+            self.settings.touch_recent(&path);
+            self.save_settings();
+            self.session.status = format!("session restored from {}", path.display());
+        }
+    }
+
+    fn restore_breakpoint(&mut self, spec: BreakpointSpec, cx: &mut Context<Self>) {
+        let Some(rx) = self.call(Call::SetBreakpointSpec(spec.clone())) else { return };
+        cx.spawn(async move |this, cx| {
+            let r: Result<BreakpointSpecResult, String> = worker_client::typed(rx).await;
+            this.update(cx, |ws, cx| {
+                match r {
+                    Ok(b) => {
+                        let (file, line, pending) = match &b.resolved {
+                            Some(l) => (l.file.clone(), l.line, false),
+                            None => (spec.key.display(), spec.anchor.line, true),
+                        };
+                        ws.session.breakpoints.push(Breakpoint { id: b.id, file, line, spec: Some(spec), pending });
+                    }
+                    Err(e) => ws.session.status = format!("restoring a breakpoint failed: {e}"),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Open the saved truth tables whose file is loaded now: their source
+    /// is fetched if needed and the saved range found in it; the rest
+    /// wait for the next change of the file list.
+    fn retry_pending_truths(&mut self, cx: &mut Context<Self>) {
+        if self.truth_restoring {
+            self.truth_retry_wanted = true;
+            return;
+        }
+        if self.pending_truths.is_empty() {
+            return;
+        }
+        let todo = std::mem::take(&mut self.pending_truths);
+        self.truth_restoring = true;
+        cx.spawn(async move |this, cx| {
+            let mut later = Vec::new();
+            for saved in todo {
+                let candidates: Vec<String> = this
+                    .update(cx, |ws, _| {
+                        session_file::candidate_files(&saved.key, &ws.session.files, &ws.session.cwd)
+                            .into_iter()
+                            .map(String::from)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut found = None;
+                for file in candidates {
+                    let rx = this
+                        .update(cx, |ws, _| {
+                            (!ws.session.sources.contains_key(&file))
+                                .then(|| ws.call(Call::Source(SourceParams { file: file.clone() })))
+                                .flatten()
+                        })
+                        .ok()
+                        .flatten();
+                    if let Some(rx) = rx {
+                        let src: Result<SourceResult, String> = worker_client::typed(rx).await;
+                        if let Ok(src) = src {
+                            this.update(cx, |ws, _| ws.store_source(src)).ok();
+                        }
+                    }
+                    let range = this
+                        .update(cx, |ws, _| {
+                            ws.session
+                                .sources
+                                .get(&file)
+                                .and_then(|src| session_file::relocate_range(&src.lines, &saved.anchor))
+                        })
+                        .ok()
+                        .flatten();
+                    if let Some(range) = range {
+                        found = Some((file, range));
+                        break;
+                    }
+                }
+                match found {
+                    Some((file, range)) => {
+                        this.update(cx, |ws, cx| ws.open_saved_truth(&saved, file, range, cx)).ok();
+                    }
+                    None => later.push(saved),
+                }
+            }
+            this.update(cx, |ws, cx| {
+                ws.pending_truths.extend(later);
+                ws.truth_restoring = false;
+                if std::mem::take(&mut ws.truth_retry_wanted) {
+                    ws.retry_pending_truths(cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn open_saved_truth(&mut self, saved: &SavedTruth, file: String, range: (u32, u32), cx: &mut Context<Self>) {
+        let restore = TruthRestore {
+            cell_texts: saved.cell_texts,
+            cell_style: saved.cell_style,
+            cols: saved.cols.iter().map(|c| (c.cond.clone(), c.state)).collect(),
+            order: saved.order.clone(),
+        };
+        self.open_truth_at(file, range, saved.identity, restore, saved.window.map(WindowRect::bounds), cx);
+    }
+
+    /// Where this session is saved: the file it came from, else next to
+    /// the program.
+    pub(crate) fn session_path(&self) -> Option<PathBuf> {
+        if let Some(p) = &self.session_path {
+            return Some(p.clone());
+        }
+        let main = self.session.main_file.as_deref().filter(|m| *m != "-e" && *m != "-")?;
+        Some(self.session.cwd.join(session_file::path_for_script(main)))
+    }
+
+    /// ctrl-s: write the session file, after fetching the sources of
+    /// breakpoint files the GUI has not shown (their anchors need them).
+    fn save_session(&mut self, _: &SaveSession, _: &mut Window, cx: &mut Context<Self>) {
+        if self.session.run_state == RunState::Idle || self.session.main_file.is_none() {
+            self.session.status = "nothing to save yet".into();
+            cx.notify();
+            return;
+        }
+        let missing: Vec<String> = self
+            .session
+            .breakpoints
+            .iter()
+            .filter(|b| !b.pending && !self.session.sources.contains_key(&b.file))
+            .map(|b| b.file.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        if missing.is_empty() {
+            self.write_session(cx);
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            for file in missing {
+                let rx = this.update(cx, |ws, _| ws.call(Call::Source(SourceParams { file }))).ok().flatten();
+                let Some(rx) = rx else { continue };
+                let src: Result<SourceResult, String> = worker_client::typed(rx).await;
+                if let Ok(src) = src {
+                    this.update(cx, |ws, _| ws.store_source(src)).ok();
+                }
+            }
+            this.update(cx, |ws, cx| ws.write_session(cx)).ok();
+        })
+        .detach();
+    }
+
+    /// The open truth-table windows' state.
+    fn truth_snapshots(&mut self, cx: &mut Context<Self>) -> Vec<TruthSnapshot> {
+        self.truth_windows.retain(|h| h.is_active(cx).is_some());
+        let mut out = Vec::new();
+        for h in &self.truth_windows {
+            match h.update(cx, |tw, window, _| tw.snapshot(window)) {
+                Ok(s) => out.push(s),
+                Err(e) => log::warn!("a truth-table window could not be read: {e}"),
+            }
+        }
+        out
+    }
+
+    fn write_session(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.session_path() else {
+            self.session.status = "no script file to save the session next to".into();
+            cx.notify();
+            return;
+        };
+        let snaps = self.truth_snapshots(cx);
+        let doc = session_file::capture(&self.session, &snaps, &self.pending_truths);
+        match session_file::save(&path, &doc) {
+            Ok(()) => {
+                self.session.status = format!("session saved: {}", path.display());
+                self.session_path = Some(path.clone());
+                self.settings.touch_recent(&path);
+                self.save_settings();
+            }
+            Err(e) => self.session.status = format!("saving the session failed: {e}"),
+        }
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------ settings
+
+    /// A setting shown in this window changed: write them all.
+    fn settings_changed(&mut self) {
+        self.settings.tab_width = self.tab_width;
+        self.settings.show_optree = self.show_optree;
+        self.settings.show_console = self.show_console;
+        self.settings.console_h = f32::from(self.console_h);
+        self.settings.show_libs = self.session.show_libs;
+        self.save_settings();
+    }
+
+    fn save_settings(&mut self) {
+        if let Err(e) = self.settings.save_to(self.settings_path.as_deref()) {
+            log::warn!("settings not saved: {e}");
+            self.session.status = format!("settings not saved: {e}");
+        }
+    }
+
+    /// The truth-table cell chips set the defaults for new windows.
+    pub(crate) fn set_truth_defaults(&mut self, cell_texts: Option<bool>, cell_style: CellStyle) {
+        if (self.settings.cell_texts, self.settings.cell_style) != (cell_texts, cell_style) {
+            self.settings.cell_texts = cell_texts;
+            self.settings.cell_style = cell_style;
+            self.save_settings();
+        }
+    }
+
+    /// The main window's place, remembered when it closes.
+    pub fn remember_window(&mut self, bounds: Bounds<Pixels>) {
+        self.settings.window = Some(WindowRect::from_bounds(bounds));
+        self.save_settings();
+    }
+
+    /// ctrl-q in this window: remember its place, then quit (from outside
+    /// the window's update: X11 cannot quit from inside it).
+    fn quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
+        self.remember_window(window.bounds());
+        cx.spawn(async move |_, cx| {
+            cx.update(|cx| cx.quit()).ok();
         })
         .detach();
     }
@@ -834,11 +1177,7 @@ impl Workspace {
                     match r {
                         Ok(b) => {
                             if !ws.session.breakpoints.iter().any(|x| x.id == b.id) {
-                                ws.session.breakpoints.push(Breakpoint {
-                                    id: b.id,
-                                    file,
-                                    line: b.line,
-                                });
+                                ws.session.breakpoints.push(Breakpoint::placed(b.id, file, b.line));
                             }
                             ws.session.status = format!("breakpoint at line {}", b.line);
                         }
@@ -863,6 +1202,7 @@ impl Workspace {
         }
         self.open_file(s.file.clone(), Some(s.line), cx);
         self.highlight_stop();
+        self.retry_pending_truths(cx);
         if let Some(rx) = self.call(Call::Stack) {
             cx.spawn(async move |this, cx| {
                 let r: Result<Vec<StackFrame>, String> = worker_client::typed(rx).await;
@@ -965,7 +1305,9 @@ impl Workspace {
 
     fn on_root_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         scrollbar::drag_up(self, cx);
-        self.console_sash = None;
+        if self.console_sash.take().is_some() {
+            self.settings_changed();
+        }
     }
 
     // ------------------------------------------------------------ console
@@ -1114,16 +1456,19 @@ impl Workspace {
     fn cycle_tab_width(&mut self, _: &CycleTabWidth, _: &mut Window, cx: &mut Context<Self>) {
         let i = TAB_WIDTHS.iter().position(|w| *w == self.tab_width).unwrap_or(0);
         self.tab_width = TAB_WIDTHS[(i + 1) % TAB_WIDTHS.len()];
+        self.settings_changed();
         cx.notify();
     }
 
     fn toggle_optree(&mut self, _: &ToggleOpTree, _: &mut Window, cx: &mut Context<Self>) {
         self.show_optree = !self.show_optree;
+        self.settings_changed();
         cx.notify();
     }
 
     fn toggle_console(&mut self, _: &ToggleConsole, _: &mut Window, cx: &mut Context<Self>) {
         self.show_console = !self.show_console;
+        self.settings_changed();
         cx.notify();
     }
 
@@ -1716,6 +2061,7 @@ impl Workspace {
                     })
                     .on_click(cx.listener(|ws, _, _, cx| {
                         ws.session.show_libs = !ws.session.show_libs;
+                        ws.settings_changed();
                         cx.notify();
                     })),
             );
@@ -1844,15 +2190,16 @@ impl Workspace {
         let sel = self.session.selection_range();
         let op_line = self.session.selected_op.and_then(|id| self.session.op_line(id));
         let stop_line = self.session.stop_line_here();
-        let bp_lines: HashSet<u32> = match &self.session.current_file {
+        // line → pending?
+        let bp_lines: std::collections::HashMap<u32, bool> = match &self.session.current_file {
             Some(f) => self
                 .session
                 .breakpoints
                 .iter()
                 .filter(|b| &b.file == f)
-                .map(|b| b.line)
+                .map(|b| (b.line, b.pending))
                 .collect(),
-            None => HashSet::new(),
+            None => Default::default(),
         };
         let title = match &self.session.current_file {
             Some(f) => f.clone(),
@@ -1860,6 +2207,7 @@ impl Workspace {
         };
         let tab = self.tab_width;
         let title_color = if self.pane == Pane::Source { t.accent } else { muted };
+        let can_save = self.session.run_state != RunState::Idle;
         let title_row = div()
             .flex()
             .items_center()
@@ -1867,17 +2215,37 @@ impl Workspace {
             .child(panel_title(&title, title_color))
             .child(
                 div()
-                    .id("source-tab")
-                    .debug_selector(|| "source-tab".into())
-                    .px_2()
-                    .mr_1()
-                    .text_size(px(11.))
-                    .text_color(muted)
-                    .cursor_pointer()
-                    .whitespace_nowrap()
-                    .hover(|d| d.text_color(fg))
-                    .on_click(|_, window, cx| window.dispatch_action(Box::new(CycleTabWidth), cx))
-                    .child(format!("tab: {tab}")),
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .id("source-save")
+                            .debug_selector(|| "source-save".into())
+                            .px_2()
+                            .text_size(px(11.))
+                            .text_color(if can_save { muted } else { t.button_disabled_fg })
+                            .whitespace_nowrap()
+                            .when(can_save, |d| {
+                                d.cursor_pointer()
+                                    .hover(|d| d.text_color(fg))
+                                    .on_click(|_, window, cx| window.dispatch_action(Box::new(SaveSession), cx))
+                            })
+                            .child("save session (ctrl-s)"),
+                    )
+                    .child(
+                        div()
+                            .id("source-tab")
+                            .debug_selector(|| "source-tab".into())
+                            .px_2()
+                            .mr_1()
+                            .text_size(px(11.))
+                            .text_color(muted)
+                            .cursor_pointer()
+                            .whitespace_nowrap()
+                            .hover(|d| d.text_color(fg))
+                            .on_click(|_, window, cx| window.dispatch_action(Box::new(CycleTabWidth), cx))
+                            .child(format!("tab: {tab}")),
+                    ),
             );
         let source_base = self.source_scroll.0.borrow().base_handle.clone();
         div()
@@ -1925,8 +2293,10 @@ impl Workspace {
                             } else {
                                 None
                             };
-                            let has_bp = bp_lines.contains(&line);
-                            let marker = if has_bp {
+                            let has_bp = bp_lines.contains_key(&line);
+                            let marker = if bp_lines.get(&line) == Some(&true) {
+                                "○"
+                            } else if has_bp {
                                 "●"
                             } else if stop_line == Some(line) {
                                 "▶"
@@ -2226,12 +2596,14 @@ impl Workspace {
         let t = Theme::get(cx);
         let s = &self.session;
         let left = s.status.clone();
+        let pending = s.pending_breakpoints();
         let right = format!(
-            "perl {}  worker pid {}  {}  breakpoints {}",
+            "perl {}  worker pid {}  {}  breakpoints {}{}",
             s.perl_version.as_deref().unwrap_or("?"),
             s.worker.as_ref().map(|w| w.pid).unwrap_or(0),
             s.run_state.label(),
-            s.breakpoints.len()
+            s.breakpoints.len(),
+            if pending > 0 { format!(" ({pending} pending)") } else { String::new() }
         );
         div()
             .flex()
@@ -2357,6 +2729,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_optree))
             .on_action(cx.listener(Self::toggle_console))
             .on_action(cx.listener(Self::cycle_tab_width))
+            .on_action(cx.listener(Self::save_session))
+            .on_action(cx.listener(Self::quit))
             .on_action(cx.listener(Self::cursor_up))
             .on_action(cx.listener(Self::cursor_down))
             .on_action(cx.listener(Self::extend_up))

@@ -20,6 +20,8 @@ use logicnav_protocol::{Call, Identity, LogicRangeParams, LogicRangeResult};
 
 use crate::scrollbar::{self, DragHost, ScrollbarDrag};
 use crate::session::PathHighlight;
+use crate::session_file::TruthSnapshot;
+use crate::settings::{Settings, WindowRect};
 use crate::theme::Theme;
 use crate::truth_table::{CellStyle, ColState, RowArea, TruthTable, path_trace};
 use crate::worker_client;
@@ -27,6 +29,27 @@ use crate::workspace::{ClearSelection, CloseTruthWindow, CycleIdentity, Workspac
 
 /// A pending answer of the worker.
 pub(crate) type LogicRx = futures::channel::oneshot::Receiver<Result<serde_json::Value, String>>;
+
+/// How a new window shows its table: the global defaults, or what a
+/// session saved for it (column states by condition text, display order).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TruthRestore {
+    pub cell_texts: Option<bool>,
+    pub cell_style: CellStyle,
+    pub cols: Vec<(String, ColState)>,
+    pub order: Vec<String>,
+}
+
+impl TruthRestore {
+    pub fn defaults(settings: &Settings) -> TruthRestore {
+        TruthRestore {
+            cell_texts: settings.cell_texts,
+            cell_style: settings.cell_style,
+            cols: Vec::new(),
+            order: Vec::new(),
+        }
+    }
+}
 
 /// The view of one truth-table window.
 pub struct TruthWindow {
@@ -60,6 +83,8 @@ pub struct TruthWindow {
     /// What an outcome cell shows: the route's statements and the
     /// outcome, or the outcome alone.
     pub(crate) cell_style: CellStyle,
+    /// Saved column states to apply to the first table that arrives.
+    restore: Option<TruthRestore>,
     scrollbar_drag: Option<ScrollbarDrag>,
     focus: FocusHandle,
     pending: Option<Task<()>>,
@@ -84,9 +109,12 @@ impl TruthWindow {
         range: (u32, u32),
         identity: Identity,
         rx: Option<LogicRx>,
+        restore: TruthRestore,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> TruthWindow {
+        let (cell_texts, cell_style) = (restore.cell_texts, restore.cell_style);
+        let saved_cols = (!restore.cols.is_empty() || !restore.order.is_empty()).then_some(restore);
         let mut tw = TruthWindow {
             ws,
             file,
@@ -101,8 +129,9 @@ impl TruthWindow {
             header_images: HashMap::new(),
             header_hover: None,
             header_mouse: None,
-            cell_texts: None,
-            cell_style: CellStyle::Trace,
+            cell_texts,
+            cell_style,
+            restore: saved_cols,
             scrollbar_drag: None,
             focus: cx.focus_handle(),
             pending: None,
@@ -149,6 +178,32 @@ impl TruthWindow {
                 short_path(&self.file)
             ),
             _ => format!("Truth table: {} L{lo}-{hi}", short_path(&self.file)),
+        }
+    }
+
+    /// What a session file keeps of this window.
+    pub(crate) fn snapshot(&self, window: &Window) -> TruthSnapshot {
+        let cols = match (&self.truth, &self.restore) {
+            (Some(t), _) => t.column_texts(),
+            (None, Some(r)) => {
+                let mut cols = r.cols.clone();
+                for text in &r.order {
+                    if !cols.iter().any(|(c, _)| c == text) {
+                        cols.push((text.clone(), ColState::Shown));
+                    }
+                }
+                cols
+            }
+            (None, None) => Vec::new(),
+        };
+        TruthSnapshot {
+            file: self.file.clone(),
+            range: self.range,
+            identity: self.identity,
+            cell_texts: self.cell_texts,
+            cell_style: self.cell_style,
+            cols,
+            window: Some(WindowRect::from_bounds(window.bounds())),
         }
     }
 
@@ -208,6 +263,12 @@ impl TruthWindow {
     fn close(&mut self, _: &CloseTruthWindow, window: &mut Window, cx: &mut Context<Self>) {
         self.push_highlight(None, None, cx);
         window.remove_window();
+    }
+
+    /// The cell chips set the defaults for new windows (saved globally).
+    fn push_defaults(&mut self, cx: &mut Context<Self>) {
+        let (texts, style) = (self.cell_texts, self.cell_style);
+        self.ws.update(cx, |ws, _| ws.set_truth_defaults(texts, style));
     }
 
     /// Show `line` of this window's file in the main window.
@@ -489,7 +550,13 @@ impl TruthWindow {
                 // after an identity change the columns are different
                 // conditions: start from the spec's order and states
                 Some(old) if !fresh => TruthTable::rebuild_keeping(&old, res.range.logic.clone()),
-                _ => TruthTable::new(res.range.logic.clone()),
+                _ => {
+                    let mut t = TruthTable::new(res.range.logic.clone());
+                    if let Some(saved) = self.restore.take() {
+                        t.apply_saved(&saved.cols, &saved.order);
+                    }
+                    t
+                }
             }),
             Err(_) => None,
         };
@@ -781,6 +848,7 @@ impl TruthWindow {
                     .hover(|d| d.text_color(accent))
                     .on_click(cx.listener(move |tw, _, _, cx| {
                         tw.cell_texts = Some(!cell_texts);
+                        tw.push_defaults(cx);
                         cx.notify();
                     }))
                     .child(format!(
@@ -802,6 +870,7 @@ impl TruthWindow {
                     .hover(|d| d.text_color(accent))
                     .on_click(cx.listener(move |tw, _, _, cx| {
                         tw.cell_style = cell_style.next();
+                        tw.push_defaults(cx);
                         cx.notify();
                     }))
                     .child(format!("outcome: {}", cell_style.label())),

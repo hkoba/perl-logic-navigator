@@ -56,10 +56,11 @@ pub fn worker_path() -> PathBuf {
 
 impl WorkerClient {
     /// Start the worker on `perl_args`, with `env` added to its (and so
-    /// perl's) environment.
+    /// perl's) environment, in `cwd` when given.
     pub fn spawn(
         perl_args: &[String],
         env: &[(String, String)],
+        cwd: Option<&std::path::Path>,
         tx: mpsc::UnboundedSender<WorkerMsg>,
     ) -> anyhow::Result<WorkerClient> {
         let (ours, theirs) = UnixStream::pair()?;
@@ -68,6 +69,9 @@ impl WorkerClient {
         let mut cmd = Command::new(&path);
         cmd.arg("--ctl-fd").arg("3").arg("--").args(perl_args);
         cmd.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
         cmd.stdin(Stdio::inherit())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

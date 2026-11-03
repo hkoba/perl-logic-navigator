@@ -12,13 +12,15 @@
 use std::collections::BTreeSet;
 
 use inspect_core::passes::logic::{CondLit, LogicSpec};
+use serde::{Deserialize, Serialize};
 
 /// Above this many free conditions the rows are not enumerated.
 pub const MAX_FREE_COLS: usize = 14;
 /// Node budget of the outcome-set recursion for one row.
 pub const SPLIT_BUDGET: usize = 1 << 12;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ColState {
     /// Enumerated (a column of the table).
     Shown,
@@ -87,7 +89,8 @@ impl OutcomeCell {
 }
 
 /// What an outcome cell shows for a row with a single outcome.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CellStyle {
     /// The statements executed on the route, then the outcome
     /// (`log_it("go"); note(); return "both"`).
@@ -370,9 +373,34 @@ impl TruthTable {
     }
 
     /// Columns in display order with their state.
-    #[allow(dead_code)] // column reordering / outcome filter UI to come
     pub fn columns(&self) -> impl Iterator<Item = (usize, ColState)> + '_ {
         self.order.iter().map(|&c| (c, self.state[c]))
+    }
+
+    /// Columns in display order as `(condition text, state)`.
+    pub fn column_texts(&self) -> Vec<(String, ColState)> {
+        self.columns().map(|(c, s)| (self.spec.conds[c].clone(), s)).collect()
+    }
+
+    /// Restore saved column states (by condition text) and a display
+    /// order (condition texts, first to last); conditions not named keep
+    /// their state and follow in `spec.conds` order.
+    pub fn apply_saved(&mut self, cols: &[(String, ColState)], order: &[String]) {
+        for (text, state) in cols {
+            if let Some(c) = self.spec.conds.iter().position(|x| x == text) {
+                self.state[c] = *state;
+            }
+        }
+        if !order.is_empty() {
+            let mut keyed: Vec<(usize, usize)> = self
+                .order
+                .iter()
+                .map(|&c| (order.iter().position(|t| *t == self.spec.conds[c]).unwrap_or(usize::MAX), c))
+                .collect();
+            keyed.sort();
+            self.order = keyed.into_iter().map(|(_, c)| c).collect();
+        }
+        self.recompute();
     }
 
     #[allow(dead_code)] // column reordering / outcome filter UI to come
@@ -1211,5 +1239,21 @@ mod tests {
             [2, 1, 0],
             "$y, $x, then the new $z"
         );
+    }
+
+    #[test]
+    fn apply_saved_by_text() {
+        let mut t = TruthTable::new(spec());
+        t.apply_saved(
+            &[("$y".into(), ColState::FixedFalse), ("$gone".into(), ColState::Hidden)],
+            &["$y".to_string(), "$gone".to_string()],
+        );
+        assert_eq!((t.state(0), t.state(1)), (ColState::Shown, ColState::FixedFalse));
+        assert_eq!(t.columns().map(|(c, _)| c).collect::<Vec<_>>(), [1, 0], "$y first, the rest as before");
+        assert_eq!(t.column_texts(), vec![("$y".to_string(), ColState::FixedFalse), ("$x".to_string(), ColState::Shown)]);
+        // an empty order keeps the current one
+        t.apply_saved(&[("$x".into(), ColState::Hidden)], &[]);
+        assert_eq!(t.columns().map(|(c, _)| c).collect::<Vec<_>>(), [1, 0]);
+        assert_eq!(t.free_cols(), &[] as &[usize]);
     }
 }

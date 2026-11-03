@@ -7,16 +7,18 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui::{Entity, KeyBinding, Modifiers, MouseButton, TestAppContext, VisualTestContext, WindowHandle, point, px};
-use logicnav_protocol::{Identity, SubRef};
+use logicnav_protocol::{Anchor, BreakpointSpec, FileKey, Identity, SubRef};
 
 use crate::theme::Theme;
 use crate::session::{NodeState, RunState};
+use crate::session_file::{SavedCol, SavedTruth, SessionDoc};
+use crate::settings::Settings;
 use crate::truth_table::{CellStyle, ColState, RowArea};
 use crate::truth_view::TruthWindow;
 use crate::workspace::{
     ClearSelection, CloseTruthWindow, CursorDown, CursorLeft, CursorRight, CursorUp, CycleIdentity, ExtendDown,
-    FocusEval, NavKey, NavRow, OpTreeMode, OpenTruthTable, Pane, RunOrContinue, StepLine, StepOver,
-    ToggleBreakpoint, ToggleOpTreeMode, Workspace,
+    FocusEval, Launch, NavKey, NavRow, OpTreeMode, OpenTruthTable, Pane, RunOrContinue, SaveSession, StepLine,
+    StepOver, ToggleBreakpoint, ToggleOpTreeMode, Workspace,
 };
 
 fn workspace_root() -> PathBuf {
@@ -1049,3 +1051,278 @@ fn cursor_keys_move_the_selection(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("up");
     cx.update(|_, cx| assert_eq!(ws.read(cx).session.selected_op, Some(root_id), "up at the top stays"));
 }
+
+// ------------------------------------------------------------- sessions
+
+/// A fresh directory for one test, with a copy of `examples/perl/guard.pl`
+/// in it; `insert_after` adds two comment lines after that line of the
+/// copy. Returns the directory and the copy's path.
+fn scratch_guard(name: &str, insert_after: Option<usize>) -> (PathBuf, String) {
+    let dir = std::env::temp_dir().join(format!("perl-logicnav-ui-{}-{name}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let text = std::fs::read_to_string(workspace_root().join("examples/perl/guard.pl")).unwrap();
+    let mut lines: Vec<&str> = text.lines().collect();
+    if let Some(n) = insert_after {
+        lines.insert(n, "# inserted");
+        lines.insert(n, "# inserted");
+    }
+    let script = dir.join("guard.pl");
+    std::fs::write(&script, lines.join("\n") + "\n").unwrap();
+    (dir, script.to_string_lossy().into_owned())
+}
+
+/// A session for guard.pl as written: a breakpoint on `note();` (line
+/// 10) and a truth table of the `if ($y)` block (lines 9-12) with `$y`
+/// fixed to F and exit-style cells.
+fn guard_session(script: &str) -> SessionDoc {
+    let lines = |s: &[&str]| s.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+    SessionDoc {
+        perl_args: vec![script.to_string(), "1".into(), "1".into()],
+        breakpoints: vec![BreakpointSpec {
+            key: FileKey::Path { path: script.to_string() },
+            anchor: Anchor {
+                line: 10,
+                text: lines(&["        note();"]),
+                before: lines(&["    log_it(\"go\");", "    if ($y) {"]),
+                after: lines(&["        return \"both\";", "    }"]),
+            },
+        }],
+        truth_tables: vec![SavedTruth {
+            key: FileKey::Path { path: script.to_string() },
+            anchor: Anchor {
+                line: 9,
+                text: lines(&["    if ($y) {", "        note();", "        return \"both\";", "    }"]),
+                before: lines(&["    return \"none\" unless $x;", "    log_it(\"go\");"]),
+                after: lines(&["    done();", "    return \"x-only\";"]),
+            },
+            identity: Identity::Strict,
+            cell_texts: None,
+            cell_style: CellStyle::Exit,
+            cols: vec![SavedCol { cond: "$y".into(), state: ColState::FixedFalse }],
+            order: vec!["$y".into()],
+            window: None,
+        }],
+        ..SessionDoc::default()
+    }
+}
+
+fn launch_test_workspace(cx: &mut TestAppContext, launch: Launch) -> (Entity<Workspace>, &mut VisualTestContext) {
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        Theme::install(cx);
+        cx.bind_keys([
+            KeyBinding::new("ctrl-shift-t", OpenTruthTable, Some("Workspace")),
+            KeyBinding::new("ctrl-s", SaveSession, Some("Workspace")),
+            KeyBinding::new("f5", RunOrContinue, Some("Workspace")),
+        ]);
+    });
+    let (ws, cx) = cx.add_window_view(|_, cx| Workspace::launch(launch, cx));
+    cx.update(|window, cx| {
+        let h = ws.read(cx).focus_handle_for_test();
+        window.focus(&h);
+    });
+    wait_until(cx, "the program to load", |cx| {
+        cx.update(|_, cx| {
+            let s = &ws.read(cx).session;
+            s.current_source().is_some() && !s.subs.is_empty() && s.run_state == RunState::Loaded
+        })
+    });
+    (ws, cx)
+}
+
+#[gpui::test]
+fn save_session_writes_anchors_and_cols(cx: &mut TestAppContext) {
+    // SAFETY: single-threaded test setup before the worker is spawned
+    unsafe { std::env::set_var("LOGICNAV_WORKER", worker_binary()) };
+    let (dir, script) = scratch_guard("save", None);
+    let config = dir.join("config.json");
+    let launch = Launch { settings_path: Some(config.clone()), ..Launch::new(vec![script.clone()]) };
+    let (ws, cx) = launch_test_workspace(cx, launch);
+
+    cx.update(|_, cx| ws.update(cx, |w, cx| w.toggle_breakpoint(10, cx)));
+    wait_until(cx, "the breakpoint", |cx| cx.update(|_, cx| ws.read(cx).session.breakpoints.len() == 1));
+    cx.update(|_, cx| ws.update(cx, |w, _| w.session.selection = Some((9, 12))));
+    let (tw, _handle, mut tcx) = open_truth_window(cx, &ws);
+    tcx.update(|_, cx| tw.update(cx, |t, cx| t.truth_set_col(0, ColState::FixedTrue, cx)));
+    cx.update(|_, cx| assert_eq!(ws.read(cx).session_path(), Some(PathBuf::from(format!("{script}.logicnav.json")))));
+
+    cx.simulate_keystrokes("ctrl-s");
+    wait_until(cx, "the session to be saved", |cx| {
+        cx.update(|_, cx| ws.read(cx).session.status.starts_with("session saved: "))
+    });
+    let path = PathBuf::from(format!("{script}.logicnav.json"));
+    let doc = crate::session_file::load(&path).unwrap();
+    assert_eq!(doc.perl_args, vec![script.clone()]);
+    assert_eq!(doc.cwd.as_deref(), std::env::current_dir().unwrap().to_str());
+    assert_eq!(doc.breakpoints.len(), 1);
+    let b = &doc.breakpoints[0];
+    assert_eq!(b.key, FileKey::Path { path: script.clone() });
+    assert_eq!((b.anchor.line, &b.anchor.text[..]), (10, &["        note();".to_string()][..]));
+    assert_eq!(b.anchor.before, vec!["    log_it(\"go\");".to_string(), "    if ($y) {".to_string()]);
+    assert_eq!(b.anchor.after.len(), 2);
+    assert_eq!(doc.truth_tables.len(), 1);
+    let t = &doc.truth_tables[0];
+    assert_eq!((t.anchor.line, t.anchor.text.len()), (9, 4));
+    assert_eq!(t.cols, vec![SavedCol { cond: "$y".into(), state: ColState::FixedTrue }]);
+    assert_eq!(t.order, vec!["$y".to_string()]);
+    assert_eq!((t.identity, t.cell_style), (Identity::Strict, CellStyle::Trace));
+    assert!(t.window.is_some());
+    // the settings now list the session
+    let settings = Settings::load_from(Some(&config));
+    assert_eq!(settings.recent_sessions.len(), 1);
+    assert_eq!(settings.recent_sessions[0].path, path.to_string_lossy());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[gpui::test]
+fn restore_session_reopens_breakpoints_and_truths(cx: &mut TestAppContext) {
+    // SAFETY: single-threaded test setup before the worker is spawned
+    unsafe { std::env::set_var("LOGICNAV_WORKER", worker_binary()) };
+    let (dir, script) = scratch_guard("restore", None);
+    let doc = guard_session(&script);
+    let path = PathBuf::from(format!("{script}.logicnav.json"));
+    let launch = Launch { session: Some((path, doc.clone())), ..Launch::new(doc.perl_args.clone()) };
+    let (ws, cx) = launch_test_workspace(cx, launch);
+
+    wait_until(cx, "the breakpoint and the truth window", |cx| {
+        cx.update(|_, cx| {
+            let w = ws.read(cx);
+            w.session.breakpoints.len() == 1 && w.truth_windows.len() == 1
+        })
+    });
+    cx.update(|_, cx| {
+        let w = ws.read(cx);
+        let b = &w.session.breakpoints[0];
+        assert_eq!((b.file.as_str(), b.line, b.pending), (script.as_str(), 10, false));
+        assert!(b.spec.is_some());
+        assert!(w.pending_truths.is_empty());
+        assert!(w.session.status.starts_with("session restored from "), "{}", w.session.status);
+    });
+    let handle = cx.update(|_, cx| ws.read(cx).truth_windows[0]);
+    let view = cx.update(|_, cx| handle.root(cx).unwrap());
+    let mut tcx = VisualTestContext::from_window(handle.into(), cx);
+    wait_until(&mut tcx, "the restored table", |cx| cx.update(|_, cx| view.read(cx).truth.is_some()));
+    tcx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!((v.file.as_str(), v.range, v.cell_style), (script.as_str(), (9, 12), CellStyle::Exit));
+        let t = v.truth.as_ref().unwrap();
+        assert_eq!(t.column_texts(), vec![("$y".to_string(), ColState::FixedFalse)]);
+    });
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[gpui::test]
+fn session_relocates_after_line_shift(cx: &mut TestAppContext) {
+    // SAFETY: single-threaded test setup before the worker is spawned
+    unsafe { std::env::set_var("LOGICNAV_WORKER", worker_binary()) };
+    // two lines inserted after line 4: everything below moved down by 2
+    let (dir, script) = scratch_guard("shift", Some(4));
+    let doc = guard_session(&script);
+    let path = PathBuf::from(format!("{script}.logicnav.json"));
+    let launch = Launch { session: Some((path, doc.clone())), ..Launch::new(doc.perl_args.clone()) };
+    let (ws, cx) = launch_test_workspace(cx, launch);
+    wait_until(cx, "the breakpoint and the truth window", |cx| {
+        cx.update(|_, cx| {
+            let w = ws.read(cx);
+            w.session.breakpoints.len() == 1 && w.truth_windows.len() == 1
+        })
+    });
+    let handle = cx.update(|_, cx| {
+        let w = ws.read(cx);
+        assert_eq!((w.session.breakpoints[0].line, w.session.breakpoints[0].pending), (12, false));
+        w.truth_windows[0]
+    });
+    cx.update(|_, cx| {
+        let v = handle.root(cx).unwrap();
+        assert_eq!(v.read(cx).range, (11, 14));
+    });
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A breakpoint in a file the program `require`s while running is
+/// pending until then, placed by the worker when the file is compiled,
+/// and the program stops on it; a truth table in a string eval opens
+/// once the eval has run.
+#[gpui::test]
+fn dynamic_breakpoint_resolves_at_require(cx: &mut TestAppContext) {
+    // SAFETY: single-threaded test setup before the worker is spawned
+    unsafe { std::env::set_var("LOGICNAV_WORKER", worker_binary()) };
+    let root = workspace_root();
+    let script = root.join("examples/perl/dynamic.pl").to_string_lossy().into_owned();
+    let dyn_pm = root.join("examples/perl/lib/Dyn.pm").to_string_lossy().into_owned();
+    let lines = |s: &[&str]| s.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+    let doc = SessionDoc {
+        perl_args: vec![script.clone()],
+        breakpoints: vec![BreakpointSpec {
+            key: FileKey::Path { path: dyn_pm.clone() },
+            anchor: Anchor { line: 7, text: lines(&["    my $m = $n * 2;"]), before: vec![], after: vec![] },
+        }],
+        truth_tables: vec![SavedTruth {
+            key: FileKey::Eval { host: script.clone(), line: 32, sub: Some("main::evsub".into()) },
+            anchor: Anchor {
+                line: 2,
+                text: lines(&["    my ($v) = @_;", "    my $w = $v + 1;", "    return $w * 2;"]),
+                before: lines(&["sub evsub {"]),
+                after: lines(&["}", "1;"]),
+            },
+            identity: Identity::Strict,
+            cell_texts: None,
+            cell_style: CellStyle::Trace,
+            cols: vec![],
+            order: vec![],
+            window: None,
+        }],
+        ..SessionDoc::default()
+    };
+    let dir = std::env::temp_dir().join(format!("perl-logicnav-ui-{}-dynamic", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("dynamic.pl.logicnav.json");
+    let launch = Launch { session: Some((path, doc)), ..Launch::new(vec![script.clone()]) };
+    let (ws, cx) = launch_test_workspace(cx, launch);
+    wait_until(cx, "the pending breakpoint", |cx| cx.update(|_, cx| ws.read(cx).session.breakpoints.len() == 1));
+    cx.update(|_, cx| {
+        let w = ws.read(cx);
+        let b = &w.session.breakpoints[0];
+        assert!(b.pending, "{b:?}");
+        assert_eq!(b.line, 7);
+        assert_eq!(w.session.pending_breakpoints(), 1);
+        assert_eq!(w.pending_truths.len(), 1, "the eval has not run");
+    });
+
+    cx.simulate_keystrokes("f5");
+    wait_until(cx, "the stop in Dyn.pm", |cx| cx.update(|_, cx| ws.read(cx).session.run_state == RunState::Stopped));
+    cx.update(|_, cx| {
+        let w = ws.read(cx);
+        let s = w.session.stopped.as_ref().unwrap();
+        assert!(s.file.ends_with("/lib/Dyn.pm"), "{s:?}");
+        assert_eq!(s.line, 7);
+        let b = &w.session.breakpoints[0];
+        assert_eq!((b.file.as_str(), b.line, b.pending), (s.file.as_str(), 7, false));
+        assert_eq!(w.session.current_file.as_deref(), Some(s.file.as_str()));
+    });
+    let g7 = cx.debug_bounds("gutter-7").expect("the stop line's gutter");
+    assert!(g7.size.width > px(0.));
+
+    // to the end: the eval runs, its file appears, the table opens on it
+    cx.simulate_keystrokes("f5");
+    wait_until(cx, "the exit and the eval's truth window", |cx| {
+        cx.update(|_, cx| {
+            let w = ws.read(cx);
+            matches!(w.session.run_state, RunState::Exited(_)) && w.truth_windows.len() == 1
+        })
+    });
+    let handle = cx.update(|_, cx| {
+        let w = ws.read(cx);
+        assert!(w.pending_truths.is_empty());
+        w.truth_windows[0]
+    });
+    cx.update(|_, cx| {
+        let v = handle.root(cx).unwrap();
+        let v = v.read(cx);
+        assert!(v.file.starts_with("(eval ") && v.file.ends_with(&format!(")[{script}:32]")), "{}", v.file);
+        assert_eq!(v.range, (2, 4));
+    });
+    std::fs::remove_dir_all(&dir).ok();
+}
+
