@@ -12,7 +12,9 @@
 use std::path::{Path, PathBuf};
 
 use gpui::SharedString;
-use logicnav_protocol::{Anchor, BreakpointSpec, FileInfo, FileKey, Identity, SubInfo, SubRef, eval_name, relocate};
+use logicnav_protocol::{
+    Anchor, BreakpointSpec, FileInfo, FileKey, Identity, SubInfo, SubRef, eval_name, relocate, relocate_exact,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::session::Session;
@@ -31,6 +33,10 @@ pub struct SessionDoc {
     pub cwd: Option<String>,
     pub breakpoints: Vec<BreakpointSpec>,
     pub truth_tables: Vec<SavedTruth>,
+    /// Where the program was stopped (or had stopped last) when saved:
+    /// restored as a one-shot breakpoint, so that a run gets back there
+    /// — and into the generated code the truth tables below may need.
+    pub stop: Option<BreakpointSpec>,
 }
 
 /// A truth-table window: the analysed range and how it was shown.
@@ -113,10 +119,22 @@ pub fn file_key(file: &str, line: u32, subs: &[SubInfo]) -> FileKey {
     }
 }
 
-/// The loaded files `key` may name: the path itself (as given, or the
-/// same file by another spelling relative to `cwd`), or every eval of
-/// the host file.
-pub fn candidate_files<'a>(key: &FileKey, files: &'a [FileInfo], cwd: &Path) -> Vec<&'a str> {
+/// The files `key` may name, among the listed ones and those the program
+/// is stopped in (`stack_files`; the list may not have caught up with
+/// them): the path itself (as given, or the same file by another
+/// spelling relative to `cwd`); for an eval, the evals of the host file
+/// — only those holding the named sub when the key names one (the same
+/// text is evaluated more than once, and the one that defines the sub
+/// is wanted: none until it has run), and only those on the stack when
+/// it names none: an anonymous sub is known to the worker only while it
+/// is on the stack.
+pub fn candidate_files(
+    key: &FileKey,
+    files: &[FileInfo],
+    subs: &[SubInfo],
+    stack_files: &[String],
+    cwd: &Path,
+) -> Vec<String> {
     let same = |a: &str, b: &str| {
         a == b
             || match (std::fs::canonicalize(cwd.join(a)), std::fs::canonicalize(cwd.join(b))) {
@@ -124,13 +142,29 @@ pub fn candidate_files<'a>(key: &FileKey, files: &'a [FileInfo], cwd: &Path) -> 
                 _ => false,
             }
     };
-    files
-        .iter()
+    let holds_sub = |file: &str, name: &str| {
+        subs.iter()
+            .any(|s| s.file.as_deref() == Some(file) && matches!(&s.sub_ref, SubRef::Named { name: n } if n == name))
+    };
+    let mut names: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    for f in stack_files {
+        if !names.contains(&f.as_str()) {
+            names.push(f);
+        }
+    }
+    names
+        .into_iter()
         .filter(|f| match key {
-            FileKey::Path { path } => same(path, &f.path),
-            FileKey::Eval { host, .. } => eval_name(&f.path).is_some_and(|(h, _)| same(host, h)),
+            FileKey::Path { path } => same(path, f),
+            FileKey::Eval { host, sub, .. } => {
+                eval_name(f).is_some_and(|(h, _)| same(host, h))
+                    && match sub {
+                        Some(name) => holds_sub(f, name),
+                        None => stack_files.iter().any(|s| s == f),
+                    }
+            }
         })
-        .map(|f| f.path.as_str())
+        .map(String::from)
         .collect()
 }
 
@@ -139,10 +173,11 @@ pub fn anchor_for(lines: &[SharedString], start: u32, end: u32) -> Option<Anchor
     Anchor::at(&lines, start, (end.max(start) - start + 1) as usize)
 }
 
-/// Where a saved range is now.
-pub fn relocate_range(lines: &[SharedString], a: &Anchor) -> Option<(u32, u32)> {
+/// Where a saved range is now; in an eval (`exact`) the whole text must
+/// be there.
+pub fn relocate_range(lines: &[SharedString], a: &Anchor, exact: bool) -> Option<(u32, u32)> {
     let lines: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
-    let start = relocate(&lines, a)?;
+    let start = if exact { relocate_exact(&lines, a)? } else { relocate(&lines, a)? };
     Some((start, start + a.text.len().max(1) as u32 - 1))
 }
 
@@ -162,8 +197,14 @@ pub struct TruthSnapshot {
 /// The session as it is: placed breakpoints and open tables anchored to
 /// the current text of their files (a file whose source the GUI has not
 /// fetched is skipped: fetch it first), restored-but-pending breakpoints
-/// and tables as they were loaded.
-pub fn capture(session: &Session, truths: &[TruthSnapshot], pending_truths: &[SavedTruth]) -> SessionDoc {
+/// and tables as they were loaded; the stop is the last one of this run,
+/// else `loaded_stop`.
+pub fn capture(
+    session: &Session,
+    truths: &[TruthSnapshot],
+    pending_truths: &[SavedTruth],
+    loaded_stop: Option<&BreakpointSpec>,
+) -> SessionDoc {
     let mut breakpoints = Vec::new();
     for b in &session.breakpoints {
         if b.pending {
@@ -175,6 +216,7 @@ pub fn capture(session: &Session, truths: &[TruthSnapshot], pending_truths: &[Sa
             Some(anchor) => breakpoints.push(BreakpointSpec {
                 key: file_key(&b.file, b.line, &session.subs),
                 anchor,
+                once: false,
             }),
             None => match &b.spec {
                 Some(spec) => breakpoints.push(spec.clone()),
@@ -201,6 +243,18 @@ pub fn capture(session: &Session, truths: &[TruthSnapshot], pending_truths: &[Sa
         });
     }
     truth_tables.extend(pending_truths.iter().cloned());
+    let stop = session
+        .last_stop
+        .as_ref()
+        .and_then(|(file, line)| {
+            let src = session.sources.get(file)?;
+            Some(BreakpointSpec {
+                key: file_key(file, *line, &session.subs),
+                anchor: anchor_for(&src.lines, *line, *line)?,
+                once: true,
+            })
+        })
+        .or_else(|| loaded_stop.cloned());
     SessionDoc {
         version: SESSION_VERSION,
         perl_args: session.perl_args.clone(),
@@ -208,6 +262,7 @@ pub fn capture(session: &Session, truths: &[TruthSnapshot], pending_truths: &[Sa
         cwd: Some(session.cwd.to_string_lossy().into_owned()),
         breakpoints,
         truth_tables,
+        stop,
     }
 }
 
@@ -255,12 +310,20 @@ mod tests {
             .map(|p| FileInfo { path: p.to_string(), is_main: false, has_source: true, inc_key: None, kind: FileKind::Program })
             .collect();
         let cwd = Path::new("/nonexistent");
-        assert_eq!(
-            candidate_files(&FileKey::Eval { host: "t.pl".into(), line: 1, sub: None }, &files, cwd),
-            vec!["(eval 3)[t.pl:32]", "(eval 4)[t.pl:40]"]
-        );
-        assert_eq!(candidate_files(&FileKey::Path { path: "t.pl".into() }, &files, cwd), vec!["t.pl"]);
-        assert!(candidate_files(&FileKey::Path { path: "v.pl".into() }, &files, cwd).is_empty());
+        // no sub named: only the evals the program is stopped in
+        let anon = FileKey::Eval { host: "t.pl".into(), line: 1, sub: None };
+        let stack = vec!["(eval 4)[t.pl:40]".to_string(), "t.pl".to_string()];
+        assert_eq!(candidate_files(&anon, &files, &subs, &stack, cwd), vec!["(eval 4)[t.pl:40]"]);
+        assert!(candidate_files(&anon, &files, &subs, &[], cwd).is_empty());
+        // a stack file the list has not caught up with counts too
+        let fresh = vec!["(eval 9)[t.pl:50]".to_string()];
+        assert_eq!(candidate_files(&anon, &files, &subs, &fresh, cwd), vec!["(eval 9)[t.pl:50]"]);
+        // a named sub picks the eval that defines it; none before it exists
+        let evsub = FileKey::Eval { host: "t.pl".into(), line: 1, sub: Some("main::evsub".into()) };
+        assert_eq!(candidate_files(&evsub, &files, &subs, &[], cwd), vec!["(eval 3)[t.pl:32]"]);
+        assert!(candidate_files(&evsub, &files, &[], &stack, cwd).is_empty());
+        assert_eq!(candidate_files(&FileKey::Path { path: "t.pl".into() }, &files, &subs, &[], cwd), vec!["t.pl"]);
+        assert!(candidate_files(&FileKey::Path { path: "v.pl".into() }, &files, &subs, &[], cwd).is_empty());
     }
 
     fn shared(s: &str) -> Vec<SharedString> {
@@ -273,8 +336,11 @@ mod tests {
         let a = anchor_for(&orig, 2, 4).unwrap();
         assert_eq!(a.text.len(), 3);
         let edited = shared("# new\n# new\na\nif (x) {\n  b;\n}\nc\n");
-        assert_eq!(relocate_range(&edited, &a), Some((4, 6)));
-        assert_eq!(relocate_range(&shared("z\n"), &a), None);
+        assert_eq!(relocate_range(&edited, &a, false), Some((4, 6)));
+        assert_eq!(relocate_range(&shared("z\n"), &a, false), None);
+        let partial = shared("if (x) {\n  other;\n}\n");
+        assert_eq!(relocate_range(&partial, &a, false), Some((1, 3)), "first line: good enough on disk");
+        assert_eq!(relocate_range(&partial, &a, true), None, "not in an eval");
         assert!(anchor_for(&orig, 5, 9).is_none());
     }
 
@@ -289,6 +355,7 @@ mod tests {
         let spec = BreakpointSpec {
             key: FileKey::Path { path: "later.pm".into() },
             anchor: Anchor { line: 9, text: vec!["x".into()], before: vec![], after: vec![] },
+            once: false,
         };
         session.breakpoints.push(Breakpoint { id: 2, file: "later.pm".into(), line: 9, spec: Some(spec.clone()), pending: true });
         session.breakpoints.push(Breakpoint::placed(3, "unfetched.pm".into(), 1));
@@ -311,7 +378,17 @@ mod tests {
             order: vec![],
             window: None,
         };
-        let doc = capture(&session, &[snap], std::slice::from_ref(&pending));
+        let loaded_stop = BreakpointSpec {
+            key: FileKey::Path { path: "old.pl".into() },
+            anchor: Anchor { line: 1, text: vec!["y".into()], before: vec![], after: vec![] },
+            once: true,
+        };
+        let doc = capture(&session, &[snap.clone()], std::slice::from_ref(&pending), Some(&loaded_stop));
+        assert_eq!(doc.stop, Some(loaded_stop.clone()), "no stop of this run: the loaded one");
+        session.last_stop = Some(("t.pl".into(), 4));
+        let doc = capture(&session, &[snap], std::slice::from_ref(&pending), Some(&loaded_stop));
+        let stop = doc.stop.as_ref().unwrap();
+        assert_eq!((stop.once, stop.anchor.line, &stop.anchor.text[..]), (true, 4, &["four".to_string()][..]));
         assert_eq!(doc.breakpoints.len(), 2, "the unfetched one is skipped");
         assert_eq!(doc.breakpoints[0].key, FileKey::Path { path: "t.pl".into() });
         assert_eq!((doc.breakpoints[0].anchor.line, &doc.breakpoints[0].anchor.text[..]), (3, &["three".to_string()][..]));

@@ -1087,6 +1087,7 @@ fn guard_session(script: &str) -> SessionDoc {
                 before: lines(&["    log_it(\"go\");", "    if ($y) {"]),
                 after: lines(&["        return \"both\";", "    }"]),
             },
+            once: false,
         }],
         truth_tables: vec![SavedTruth {
             key: FileKey::Path { path: script.to_string() },
@@ -1257,6 +1258,7 @@ fn dynamic_breakpoint_resolves_at_require(cx: &mut TestAppContext) {
         breakpoints: vec![BreakpointSpec {
             key: FileKey::Path { path: dyn_pm.clone() },
             anchor: Anchor { line: 7, text: lines(&["    my $m = $n * 2;"]), before: vec![], after: vec![] },
+            once: false,
         }],
         truth_tables: vec![SavedTruth {
             key: FileKey::Eval { host: script.clone(), line: 32, sub: Some("main::evsub".into()) },
@@ -1326,3 +1328,162 @@ fn dynamic_breakpoint_resolves_at_require(cx: &mut TestAppContext) {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+
+/// A saved truth table in a sub made by a string eval waits for that
+/// eval: another eval of the same text (here one run at compile time)
+/// must not open it with "no sub covers".
+#[gpui::test]
+fn eval_truth_table_waits_for_its_sub(cx: &mut TestAppContext) {
+    // SAFETY: single-threaded test setup before the worker is spawned
+    unsafe { std::env::set_var("LOGICNAV_WORKER", worker_binary()) };
+    let script = workspace_root().join("examples/perl/eval_subs.pl").to_string_lossy().into_owned();
+    let lines = |s: &[&str]| s.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+    let doc = SessionDoc {
+        perl_args: vec![script.clone()],
+        truth_tables: vec![SavedTruth {
+            key: FileKey::Eval { host: script.clone(), line: 17, sub: Some("main::late".into()) },
+            anchor: Anchor {
+                line: 3,
+                text: lines(&["    if ($x) {", "        return \"yes\";", "    }"]),
+                before: lines(&["sub late {", "    my ($x) = @_;"]),
+                after: lines(&["    return \"no\";", "}"]),
+            },
+            identity: Identity::Strict,
+            cell_texts: None,
+            cell_style: CellStyle::Trace,
+            cols: vec![],
+            order: vec![],
+            window: None,
+        }],
+        ..SessionDoc::default()
+    };
+    let dir = std::env::temp_dir().join(format!("perl-logicnav-ui-{}-evalsubs", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let launch = Launch { session: Some((dir.join("s.logicnav.json"), doc)), ..Launch::new(vec![script.clone()]) };
+    let (ws, cx) = launch_test_workspace(cx, launch);
+    wait_until(cx, "the subs", |cx| cx.update(|_, cx| ws.read(cx).session.subs.iter().any(|s| s.name == "early")));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let w = ws.read(cx);
+        assert!(w.truth_windows.is_empty(), "no window on the compile-time eval");
+        assert_eq!(w.pending_truths.len(), 1);
+    });
+
+    cx.simulate_keystrokes("f5");
+    wait_until(cx, "the exit and the window on `late`", |cx| {
+        cx.update(|_, cx| {
+            let w = ws.read(cx);
+            matches!(w.session.run_state, RunState::Exited(_)) && w.truth_windows.len() == 1
+        })
+    });
+    let (handle, late_file) = cx.update(|_, cx| {
+        let w = ws.read(cx);
+        let late = w.session.subs.iter().find(|s| s.name == "late").unwrap();
+        (w.truth_windows[0], late.file.clone().unwrap())
+    });
+    let view = cx.update(|_, cx| handle.root(cx).unwrap());
+    let mut tcx = VisualTestContext::from_window(handle.into(), cx);
+    wait_until(&mut tcx, "the table", |cx| cx.update(|_, cx| view.read(cx).logic.is_some()));
+    tcx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!((v.file.as_str(), v.range), (late_file.as_str(), (3, 5)));
+        assert!(matches!(&v.logic, Some(Ok(r)) if r.target_name == "main::late"), "{:?}", v.logic.as_ref().map(|r| r.as_ref().err()));
+    });
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A session saved while stopped in an anonymous sub made by a string
+/// eval: the saved stop is a one-shot breakpoint, the run stops there
+/// (`resume`), and only then does the table saved in that sub open — the
+/// worker knows an anonymous sub while it is on the stack.
+#[gpui::test]
+fn saved_stop_resumes_into_the_eval_and_opens_its_table(cx: &mut TestAppContext) {
+    // SAFETY: single-threaded test setup before the worker is spawned
+    unsafe { std::env::set_var("LOGICNAV_WORKER", worker_binary()) };
+    let script = workspace_root().join("examples/perl/eval_anon.pl").to_string_lossy().into_owned();
+    let lines = |s: &[&str]| s.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+    let key = || FileKey::Eval { host: script.clone(), line: 9, sub: None };
+    let doc = SessionDoc {
+        perl_args: vec![script.clone()],
+        stop: Some(BreakpointSpec {
+            key: key(),
+            anchor: Anchor { line: 3, text: lines(&["    my ($x) = @_;"]), before: lines(&["package Alpha;", "sub {"]), after: vec![] },
+            once: true,
+        }),
+        truth_tables: vec![SavedTruth {
+            key: key(),
+            anchor: Anchor {
+                line: 4,
+                text: lines(&["    if ($x > 1) {", "        return 'big';", "    }"]),
+                before: lines(&["sub {", "    my ($x) = @_;"]),
+                after: lines(&["    return 'small';", "}"]),
+            },
+            identity: Identity::Strict,
+            cell_texts: None,
+            cell_style: CellStyle::Trace,
+            cols: vec![],
+            order: vec![],
+            window: None,
+        }],
+        ..SessionDoc::default()
+    };
+    let dir = std::env::temp_dir().join(format!("perl-logicnav-ui-{}-evalanon", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let launch = Launch { session: Some((dir.join("s.logicnav.json"), doc)), ..Launch::new(vec![script.clone()]) };
+    let (ws, cx) = launch_test_workspace(cx, launch);
+    wait_until(cx, "the saved stop to be sent", |cx| cx.update(|_, cx| ws.read(cx).resume_bp.is_some()));
+    cx.update(|_, cx| {
+        let w = ws.read(cx);
+        assert!(w.truth_windows.is_empty() && w.pending_truths.len() == 1, "nothing opens before the stop");
+        assert!(w.session.breakpoints.is_empty(), "the saved stop is not a user breakpoint");
+        assert!(w.session.status.ends_with("a run stops where it was saved"), "{}", w.session.status);
+    });
+
+    cx.simulate_keystrokes("f5");
+    let start = Instant::now();
+    loop {
+        cx.run_until_parked();
+        let (done, state) = cx.update(|_, cx| {
+            let w = ws.read(cx);
+            (
+                w.session.run_state == RunState::Stopped && w.truth_windows.len() == 1,
+                format!(
+                    "{:?} status={:?} pending={} windows={} stack={}",
+                    w.session.run_state,
+                    w.session.status,
+                    w.pending_truths.len(),
+                    w.truth_windows.len(),
+                    w.session.stack.len()
+                ),
+            )
+        });
+        if done {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(30), "timed out waiting for the resume stop and the table: {state}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (handle, stop_file) = cx.update(|_, cx| {
+        let w = ws.read(cx);
+        let s = w.session.stopped.as_ref().unwrap();
+        assert_eq!((s.reason, s.line), (logicnav_protocol::StopReason::Resume, 3));
+        assert!(w.resume_bp.is_none() && w.pending_truths.is_empty());
+        assert!(w.session.status.contains("where the session was saved"), "{}", w.session.status);
+        (w.truth_windows[0], s.file.clone())
+    });
+    let view = cx.update(|_, cx| handle.root(cx).unwrap());
+    let mut tcx = VisualTestContext::from_window(handle.into(), cx);
+    wait_until(&mut tcx, "the table", |cx| cx.update(|_, cx| view.read(cx).logic.is_some()));
+    tcx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!((v.file.as_str(), v.range), (stop_file.as_str(), (4, 6)));
+        match &v.logic {
+            Some(Ok(r)) => {
+                assert!(matches!(r.target, SubRef::Cv { .. }), "{:?}", r.target);
+                assert_eq!(r.range.logic.conds, vec!["$x > 1".to_string()]);
+            }
+            other => panic!("{other:?}"),
+        }
+    });
+    std::fs::remove_dir_all(&dir).ok();
+}

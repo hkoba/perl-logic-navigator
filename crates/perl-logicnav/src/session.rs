@@ -161,6 +161,8 @@ pub struct Session {
     pub breakpoints: Vec<Breakpoint>,
     /// The current stop, while `run_state == Stopped`.
     pub stopped: Option<StoppedParams>,
+    /// Where the program stopped last (file, line), stopped or not.
+    pub last_stop: Option<(String, u32)>,
     pub stack: Vec<StackFrame>,
     /// Text in the `perl>` input line.
     pub eval_input: String,
@@ -195,6 +197,7 @@ impl Session {
             console_gen: 0,
             breakpoints: Vec::new(),
             stopped: None,
+            last_stop: None,
             stack: Vec::new(),
             eval_input: String::new(),
             show_libs: false,

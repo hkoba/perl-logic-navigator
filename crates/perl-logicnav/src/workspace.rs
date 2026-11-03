@@ -158,6 +158,11 @@ pub struct Workspace {
     /// Saved truth tables whose file is not loaded (or found) yet; tried
     /// again whenever the file list changes.
     pub(crate) pending_truths: Vec<SavedTruth>,
+    /// The session's saved stop, as loaded (written back until a stop of
+    /// this run replaces it).
+    saved_stop: Option<BreakpointSpec>,
+    /// The one-shot breakpoint restoring the saved stop, until it is hit.
+    pub(crate) resume_bp: Option<u64>,
     truth_restoring: bool,
     /// The file list changed while a retry was running: run another.
     truth_retry_wanted: bool,
@@ -253,6 +258,8 @@ impl Workspace {
             settings,
             settings_path,
             pending_truths: Vec::new(),
+            saved_stop: None,
+            resume_bp: None,
             truth_restoring: false,
             truth_retry_wanted: false,
         };
@@ -295,7 +302,8 @@ impl Workspace {
                     b.line = line;
                     b.pending = false;
                 }
-                self.session.status = format!("breakpoint placed at {}:{line}", short_path(&file));
+                let what = if self.resume_bp == Some(id) { "the saved stop" } else { "breakpoint" };
+                self.session.status = format!("{what} placed at {}:{line}", short_path(&file));
             }
             WorkerMsg::Event(EventKind::NewSubs { added, removed }) => {
                 let names: Vec<String> = added.iter().map(|s| format!("{}::{}", s.package, s.name)).collect();
@@ -387,7 +395,10 @@ impl Workspace {
             let subs: Result<Vec<SubInfo>, String> = worker_client::typed(rx).await;
             this.update(cx, |ws, cx| {
                 match subs {
-                    Ok(s) => ws.session.subs = s,
+                    Ok(s) => {
+                        ws.session.subs = s;
+                        ws.retry_pending_truths(cx);
+                    }
                     Err(e) => ws.session.status = format!("subs failed: {e}"),
                 }
                 cx.notify();
@@ -842,11 +853,37 @@ impl Workspace {
         }
         self.pending_truths = doc.truth_tables;
         self.retry_pending_truths(cx);
+        if let Some(stop) = doc.stop {
+            self.saved_stop = Some(stop.clone());
+            self.restore_stop(stop, cx);
+        }
         if let Some(path) = self.session_path.clone() {
             self.settings.touch_recent(&path);
             self.save_settings();
             self.session.status = format!("session restored from {}", path.display());
+            if self.saved_stop.is_some() {
+                self.session.status += "; a run stops where it was saved";
+            }
         }
+    }
+
+    /// The saved stop becomes a one-shot breakpoint, kept apart from the
+    /// user's.
+    fn restore_stop(&mut self, stop: BreakpointSpec, cx: &mut Context<Self>) {
+        let spec = BreakpointSpec { once: true, ..stop };
+        let Some(rx) = self.call(Call::SetBreakpointSpec(spec)) else { return };
+        cx.spawn(async move |this, cx| {
+            let r: Result<BreakpointSpecResult, String> = worker_client::typed(rx).await;
+            this.update(cx, |ws, cx| {
+                match r {
+                    Ok(b) => ws.resume_bp = Some(b.id),
+                    Err(e) => ws.session.status = format!("restoring the saved stop failed: {e}"),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn restore_breakpoint(&mut self, spec: BreakpointSpec, cx: &mut Context<Self>) {
@@ -889,12 +926,13 @@ impl Workspace {
             for saved in todo {
                 let candidates: Vec<String> = this
                     .update(cx, |ws, _| {
-                        session_file::candidate_files(&saved.key, &ws.session.files, &ws.session.cwd)
-                            .into_iter()
-                            .map(String::from)
-                            .collect()
+                        let s = &ws.session;
+                        let mut stack_files: Vec<String> = s.stack.iter().map(|f| f.file.clone()).collect();
+                        stack_files.extend(s.stopped.as_ref().map(|st| st.file.clone()));
+                        session_file::candidate_files(&saved.key, &s.files, &s.subs, &stack_files, &s.cwd)
                     })
                     .unwrap_or_default();
+                let exact = matches!(saved.key, logicnav_protocol::FileKey::Eval { .. });
                 let mut found = None;
                 for file in candidates {
                     let rx = this
@@ -916,7 +954,7 @@ impl Workspace {
                             ws.session
                                 .sources
                                 .get(&file)
-                                .and_then(|src| session_file::relocate_range(&src.lines, &saved.anchor))
+                                .and_then(|src| session_file::relocate_range(&src.lines, &saved.anchor, exact))
                         })
                         .ok()
                         .flatten();
@@ -1020,7 +1058,7 @@ impl Workspace {
             return;
         };
         let snaps = self.truth_snapshots(cx);
-        let doc = session_file::capture(&self.session, &snaps, &self.pending_truths);
+        let doc = session_file::capture(&self.session, &snaps, &self.pending_truths, self.saved_stop.as_ref());
         match session_file::save(&path, &doc) {
             Ok(()) => {
                 self.session.status = format!("session saved: {}", path.display());
@@ -1193,7 +1231,14 @@ impl Workspace {
 
     fn on_stopped(&mut self, s: StoppedParams, cx: &mut Context<Self>) {
         self.session.run_state = RunState::Stopped;
-        self.session.status = format!("stopped at {}:{} ({:?})", short_path(&s.file), s.line, s.reason);
+        self.session.status = match s.reason {
+            logicnav_protocol::StopReason::Resume => {
+                self.resume_bp = None;
+                format!("stopped at {}:{}, where the session was saved", short_path(&s.file), s.line)
+            }
+            reason => format!("stopped at {}:{} ({reason:?})", short_path(&s.file), s.line),
+        };
+        self.session.last_stop = Some((s.file.clone(), s.line));
         self.session.stopped = Some(s.clone());
         self.stack_cursor = 0;
         let target = s.sub_ref.clone().unwrap_or(SubRef::Main);
@@ -1202,13 +1247,17 @@ impl Workspace {
         }
         self.open_file(s.file.clone(), Some(s.line), cx);
         self.highlight_stop();
-        self.retry_pending_truths(cx);
+        // files compiled since (evals, requires) may be new to the list
+        self.refresh_files(cx);
         if let Some(rx) = self.call(Call::Stack) {
             cx.spawn(async move |this, cx| {
                 let r: Result<Vec<StackFrame>, String> = worker_client::typed(rx).await;
                 this.update(cx, |ws, cx| {
                     if let Ok(frames) = r {
                         ws.session.stack = frames;
+                        // the frames' anonymous subs are known to the
+                        // worker now: tables in them can open
+                        ws.retry_pending_truths(cx);
                     }
                     cx.notify();
                 })
