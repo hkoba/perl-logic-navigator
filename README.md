@@ -28,6 +28,10 @@ tree), with a [GPUI](https://crates.io/crates/gpui) front end.
 perl-logicnav some-program.pl args...
 # environment for perl (repeatable); perl options go after `--`
 perl-logicnav --env DEBUG=1 -- -Ilib -MDevel::Cover some-program.pl args...
+# the session saved with ctrl-s (some-program.pl.logicnav.json): the same
+# arguments and environment, the breakpoints, the truth-table windows
+perl-logicnav --session some-program.pl
+perl-logicnav --recent        # the session files used last
 ```
 
 The program is compiled (BEGIN blocks and `use` run; the main body does
@@ -50,6 +54,7 @@ panel); the GUI talks to the worker over a control socket.
 | `ctrl-o`, `ctrl-p` | show / hide the OpTree, the program output |
 | double-click an op (tree mode) | collapse / expand |
 | `escape` | clear the selection (and close the menu) |
+| `save session` chip in the source title, or `ctrl-s` | save the session as `<script>.logicnav.json` next to the script (never done on its own): perl's arguments and `--env`, the working directory, the breakpoints and the truth-table windows with their column states. `--session` restores it; a line that moved is found again by its text, and a breakpoint in a file the program `require`s or `eval`s while running is placed when that code is compiled (shown as `○` until then) |
 | `ctrl-q` | quit (closing the main window quits too) |
 
 ### In a truth-table window
@@ -80,6 +85,14 @@ panel); the GUI talks to the worker over a control socket.
 
 Every panel has a scrollbar at its right edge (gpui draws none of its
 own): drag the thumb or click the track to jump.
+
+### Settings
+
+`~/.config/perl-logicnav/config.json` (`$XDG_CONFIG_HOME`) is written
+whenever one of these changes: the tab width, which panels are shown and
+the console's height, the `libs` toggle, the main window's size, the
+`outcome:` / `cells:` chips as the defaults for new truth-table windows,
+and the sessions used last.
 
 A result shows what the value is, not what it stringifies to: `42`, a
 bare string, `undef`, or `Foo=HASH(0x…) {a: 1, b: […]}` with one level of
