@@ -162,29 +162,61 @@ pub fn outcome_text(spec: &LogicSpec, p: usize) -> String {
     }
 }
 
-/// The trace of path `p` under `a` as one line: statements joined by
-/// `; `, the body under a header in braces, unsure statements marked
-/// `?`, the outcome last.
-pub fn trace_text(spec: &LogicSpec, p: usize, a: &[Option<bool>]) -> String {
-    let lines = path_trace(spec, p, a);
+/// How many statements every path starts with (the same unguarded
+/// statements, in the same order): the common prefix of the traces,
+/// shown once over the outcome column instead of in every cell.
+pub fn common_prefix(spec: &LogicSpec) -> usize {
+    let Some(first) = spec.paths.first() else { return 0 };
+    first
+        .stmts
+        .iter()
+        .take_while(|s| s.when.is_empty())
+        .enumerate()
+        .take_while(|(i, s)| spec.paths.iter().all(|p| p.stmts.get(*i) == Some(s)))
+        .count()
+}
+
+/// The common prefix as one line (no outcome).
+pub fn common_text(spec: &LogicSpec, n: usize) -> String {
+    match spec.paths.first() {
+        Some(p) if n > 0 => render_lines(&path_trace(spec, 0, &vec![None; spec.conds.len()])[..n.min(p.stmts.len())], 0),
+        _ => String::new(),
+    }
+}
+
+/// Statements joined by `; `, the body under a header in braces, unsure
+/// statements marked `?`. The first `skip` lines are left out (they are
+/// shown elsewhere): a body they opened starts the text with `{`.
+fn render_lines(lines: &[TraceLine], skip: usize) -> String {
     let mut out = String::new();
     let mut depth = 0;
     for (i, l) in lines.iter().enumerate() {
+        let emit = i >= skip;
         while depth > l.depth {
-            out.push_str(" }");
+            // a body opened before the first emitted line is not closed
+            // in the text either
+            if i > skip {
+                out.push_str(" }");
+            }
             depth -= 1;
         }
-        if out.ends_with('{') {
-            out.push(' ');
-        } else if !out.is_empty() {
-            out.push_str("; ");
+        if emit {
+            if i == skip {
+                out.push_str(&"{ ".repeat(depth as usize));
+            } else if out.ends_with('{') {
+                out.push(' ');
+            } else if !out.is_empty() {
+                out.push_str("; ");
+            }
+            if !l.sure {
+                out.push('?');
+            }
+            out.push_str(&l.text);
         }
-        if !l.sure {
-            out.push('?');
-        }
-        out.push_str(&l.text);
         if lines.get(i + 1).is_some_and(|n| n.depth > l.depth) {
-            out.push_str(" {");
+            if emit {
+                out.push_str(" {");
+            }
             depth += 1;
         }
     }
@@ -192,10 +224,21 @@ pub fn trace_text(spec: &LogicSpec, p: usize, a: &[Option<bool>]) -> String {
         out.push_str(" }");
         depth -= 1;
     }
-    if !out.is_empty() {
-        out.push_str("; ");
+    out
+}
+
+/// The trace of path `p` under `a` as one line, without its first `skip`
+/// statements (the common prefix): the statements, then the outcome
+/// unless it is a plain fall-through.
+pub fn trace_text(spec: &LogicSpec, p: usize, a: &[Option<bool>], skip: usize) -> String {
+    let mut out = render_lines(&path_trace(spec, p, a), skip);
+    let path = &spec.paths[p];
+    if path.kind != "fallthrough" || !path.exprs.is_empty() {
+        if !out.is_empty() {
+            out.push_str("; ");
+        }
+        out.push_str(&outcome_text(spec, p));
     }
-    out.push_str(&outcome_text(spec, p));
     out
 }
 
@@ -259,12 +302,15 @@ pub struct TruthTable {
     memo: Vec<Option<OutcomeCell>>,
     /// Rows passing the filter, built on first use when a filter is set.
     filtered_rows: Option<Vec<u32>>,
+    /// Statements every path starts with (see [`common_prefix`]).
+    common: usize,
 }
 
 impl TruthTable {
     /// Every condition shown, in `spec.conds` order.
     pub fn new(spec: LogicSpec) -> TruthTable {
         let n = spec.conds.len();
+        let common = common_prefix(&spec);
         let mut t = TruthTable {
             spec,
             state: vec![ColState::Shown; n],
@@ -273,9 +319,16 @@ impl TruthTable {
             filter: OutcomeFilter::default(),
             memo: Vec::new(),
             filtered_rows: None,
+            common,
         };
         t.recompute();
         t
+    }
+
+    /// The statements every route starts with, as one line (empty when
+    /// the routes have no common prefix).
+    pub fn common_text(&self) -> String {
+        common_text(&self.spec, self.common)
     }
 
     /// A table for `spec` that keeps the column states and the relative
@@ -526,7 +579,7 @@ impl TruthTable {
         let c = self.outcome(r).clone();
         let mut s = match c.only() {
             Some(Some(p)) => match style {
-                CellStyle::Trace => trace_text(&self.spec, p, &self.assignment(r)),
+                CellStyle::Trace => trace_text(&self.spec, p, &self.assignment(r), self.common),
                 CellStyle::Exit => self.path_label(p),
             },
             Some(None) => "-".to_string(),
@@ -824,7 +877,7 @@ mod tests {
         assert_eq!(t.cell_label(0, CellStyle::Trace), "return 0");
         assert_eq!(t.hidden_cols().collect::<Vec<_>>(), [1]);
         t.show_all();
-        assert_eq!(t.cell_label(3, CellStyle::Trace), "note(); fallthrough");
+        assert_eq!(t.cell_label(3, CellStyle::Trace), "note()", "a plain fall-through is not spelled out");
         assert_eq!(t.cell_label(3, CellStyle::Exit), "#1 L7 fallthrough");
     }
 
@@ -840,19 +893,25 @@ mod tests {
             "the `next` route is contradicted by $it = T"
         );
         assert_eq!(
-            trace_text(&spec, 1, &both),
+            trace_text(&spec, 1, &both, 0),
             "setup(); for my $it (@items) { tally($it) }; eval { risky() }; return $n"
         );
         assert_eq!(
-            trace_text(&spec, 1, &[Some(true), Some(false)]),
+            trace_text(&spec, 1, &[Some(true), Some(false)], 0),
             "setup(); for my $it (@items) { next }; eval { risky() }; return $n"
         );
         // $it hidden: both body statements, unsure
         assert_eq!(
-            trace_text(&spec, 1, &[Some(true), None]),
+            trace_text(&spec, 1, &[Some(true), None], 0),
             "setup(); for my $it (@items) { ?next; ?tally($it) }; eval { risky() }; return $n"
         );
-        assert_eq!(trace_text(&spec, 0, &[Some(false), None]), "return 0");
+        assert_eq!(trace_text(&spec, 0, &[Some(false), None], 0), "return 0");
+        // skipping the prefix: a body it opened starts the text
+        assert_eq!(trace_text(&spec, 1, &both, 1), "for my $it (@items) { tally($it) }; eval { risky() }; return $n");
+        assert_eq!(trace_text(&spec, 1, &both, 2), "{ tally($it) }; eval { risky() }; return $n");
+        assert_eq!(trace_text(&spec, 1, &both, 3), "eval { risky() }; return $n");
+        assert_eq!(common_prefix(&spec), 0, "`return 0` has no statements");
+        assert_eq!(TruthTable::new(spec.clone()).common_text(), "");
 
         let mut t = TruthTable::new(spec);
         assert_eq!(t.cell_label(3, CellStyle::Trace), "setup(); for my $it (@items) { tally($it) }; eval { risky() }; return $n");
@@ -1097,6 +1156,33 @@ mod tests {
         let h = t.highlight(1);
         assert_eq!(h.outcome_lines, [(1, 7)]);
         assert_eq!(h.inputs, [Some(true), None]);
+    }
+
+    #[test]
+    fn common_prefix_is_factored_out() {
+        // every path starts with `setup()` and the loop header; the loop
+        // body is guarded, so the prefix stops there
+        let mut spec = loop_spec();
+        spec.paths[0].stmts = vec![
+            stmt(2, 0, "setup()", &[]),
+            stmt(4, 0, "for my $it (@items)", &[]),
+            stmt(5, 1, "fail()", &[(1, false)]),
+        ];
+        assert_eq!(common_prefix(&spec), 2);
+        let mut t = TruthTable::new(spec);
+        assert_eq!(t.common_text(), "setup(); for my $it (@items)");
+        assert_eq!(t.cell_label(3, CellStyle::Trace), "{ tally($it) }; eval { risky() }; return $n");
+        assert_eq!(t.cell_label(0, CellStyle::Trace), "{ fail() }; return 0");
+        assert_eq!(t.cell_label(0, CellStyle::Exit), "#0 L3 return 0", "the exit style is untouched");
+        // a fall-through with nothing of its own: an empty cell
+        let mut spec = spec_fallthrough();
+        spec.paths[1].stmts.clear();
+        let mut t = TruthTable::new(spec);
+        assert_eq!(t.cell_label(3, CellStyle::Trace), "");
+    }
+
+    fn spec_fallthrough() -> LogicSpec {
+        spec()
     }
 
     #[test]

@@ -244,7 +244,8 @@ fn select_if_block_shows_truth_table(cx: &mut TestAppContext) {
             })
         })
     };
-    assert_eq!(labels(&mut tcx), ["fallthrough", "note(); return \"both\""]);
+    assert_eq!(labels(&mut tcx), ["", "note(); return \"both\""], "a plain fall-through is left out");
+    tcx.update(|_, cx| assert_eq!(tw.read(cx).truth.as_ref().unwrap().common_text(), ""));
     let chip = tcx.debug_bounds("truth-outcome").expect("outcome chip");
     tcx.simulate_click(chip.center(), Modifiers::default());
     tcx.run_until_parked();
@@ -773,21 +774,22 @@ fn trace_loop_rows(cx: &mut TestAppContext) {
             })
         })
     };
+    // the statements every route starts with are shown once, over the column
+    tcx.update(|_, cx| {
+        assert_eq!(tw.read(cx).truth.as_ref().unwrap().common_text(), "my ($x, @items) = @_; setup()");
+    });
     // $x = T, $it = T, $it eq "stop" = F (first column is the high bit)
     assert_eq!(
         label(&mut tcx, 0b110),
-        "my ($x, @items) = @_; setup(); my $n = 0; for my $it (@items) { tally($it); ++$n }; eval { risky() }; return $n"
+        "my $n = 0; for my $it (@items) { tally($it); ++$n }; eval { risky() }; return $n"
     );
-    assert_eq!(
-        label(&mut tcx, 0b100),
-        "my ($x, @items) = @_; setup(); my $n = 0; for my $it (@items) { next }; eval { risky() }; return $n"
-    );
-    assert_eq!(label(&mut tcx, 0b011), "my ($x, @items) = @_; setup(); return 0");
+    assert_eq!(label(&mut tcx, 0b100), "my $n = 0; for my $it (@items) { next }; eval { risky() }; return $n");
+    assert_eq!(label(&mut tcx, 0b011), "return 0");
     // with $it hidden the body statements that depend on it are unsure
     tcx.update(|_, cx| tw.update(cx, |t, cx| t.truth_set_col(1, ColState::Hidden, cx)));
     assert_eq!(
         label(&mut tcx, 0b10),
-        "my ($x, @items) = @_; setup(); my $n = 0; for my $it (@items) { ?next; ?tally($it); ?++$n }; eval { risky() }; return $n"
+        "my $n = 0; for my $it (@items) { ?next; ?tally($it); ?++$n }; eval { risky() }; return $n"
     );
     // clicking the row colours the statement lines, the loop body included
     let b = tcx.debug_bounds("truth-row-2").expect("row 2 is laid out");

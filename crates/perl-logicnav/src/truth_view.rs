@@ -704,6 +704,11 @@ impl TruthWindow {
             None => Vec::new(),
         };
         let x_offset = self.truth_scroll.0.borrow().base_handle.offset().x;
+        // the statements every route starts with sit over the outcome column
+        let outcome_head = match table.common_text() {
+            t if t.is_empty() => "outcome".to_string(),
+            t => format!("outcome, after: {t}"),
+        };
         let base = self.truth_scroll.0.borrow().base_handle.clone();
 
         // ---- title line
@@ -970,7 +975,8 @@ impl TruthWindow {
                             .left(px(n as f32 * cell_w))
                             .bottom_0()
                             .text_color(accent)
-                            .child("outcome"),
+                            .whitespace_nowrap()
+                            .child(outcome_head.clone()),
                     )
                     .children(tip)
                     .on_mouse_move({
@@ -1021,7 +1027,7 @@ impl TruthWindow {
                         .hover(|d| d.bg(chip_bg))
                         .child(format!("{} | ", pad(&texts[j], w)))
                 }))
-                .child(div().child("outcome"))
+                .child(div().child(outcome_head.clone()))
         };
         let rule: String = {
             let mut s: String = widths

@@ -10,10 +10,12 @@ shows, side by side:
   window of its own (as many as you like): the atomic conditions inside
   the range as columns, and for every assignment the statements executed
   on the way and where control leaves the range (`return` / `die` /
-  fall-through / `next` / `last`), as `setup(); for my $it (@items) {
-  tally($it); ++$n }; return $n`. A loop or `eval` body is shown in
-  braces, filtered by the row's values of the conditions inside it; a
-  statement whose condition is hidden is marked `?`.
+  `next` / `last`; a plain fall-through is left out), as `my $n = 0; for
+  my $it (@items) { tally($it); ++$n }; return $n`. The statements every
+  route starts with are shown once, over the column. A loop or `eval`
+  body is shown in braces, filtered by the row's values of the
+  conditions inside it; a statement whose condition is hidden is marked
+  `?`.
 
 Built on [libperl-rs](https://github.com/hkoba/libperl-rs) and
 [LibPerlRs::Inspect](https://github.com/hkoba/perl-LibPerlRs-Inspect)
