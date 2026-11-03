@@ -728,6 +728,7 @@ mod tests {
                 vec![inspect_core::passes::logic::CondSite { node: 3, line: Some(3), neg: false, text: String::new() }],
                 vec![inspect_core::passes::logic::CondSite { node: 9, line: Some(5), neg: false, text: String::new() }],
             ],
+            cond_negs: vec![],
         }
     }
 
@@ -751,6 +752,7 @@ mod tests {
                 vec![inspect_core::passes::logic::CondSite { node: 3, line: Some(3), neg: false, text: String::new() }],
                 vec![inspect_core::passes::logic::CondSite { node: 9, line: Some(5), neg: false, text: String::new() }],
             ],
+            cond_negs: vec![],
         }
     }
 
@@ -991,6 +993,7 @@ mod tests {
                 paths,
                 table: None,
                 cond_sites: vec![vec![]; n],
+                cond_negs: vec![],
             };
             let a: Vec<Option<bool>> = (0..n)
                 .map(|_| match next(3) {
@@ -1022,6 +1025,7 @@ mod tests {
             ],
             table: None,
             cond_sites: vec![vec![], vec![]],
+            cond_negs: vec![],
         };
         let got = outcomes_of(&spec, &[Some(true), None], SPLIT_BUDGET);
         assert_eq!(
@@ -1061,6 +1065,7 @@ mod tests {
             paths: vec![path(None, "return", &[], &[(0, true)], &[])],
             table: None,
             cond_sites: vec![vec![]; n],
+            cond_negs: vec![],
         };
         let mut t = TruthTable::new(spec);
         assert_eq!(
@@ -1086,7 +1091,8 @@ mod tests {
                 conds: vec![],
                 paths: vec![],
                 table: None,
-                cond_sites: vec![]
+                cond_sites: vec![],
+                cond_negs: vec![],
             })
             .rows(),
             RowArea::NoConds
@@ -1195,6 +1201,7 @@ mod tests {
             paths: vec![],
             table: None,
             cond_sites: vec![vec![]; 3],
+            cond_negs: vec![],
         };
         let t2 = TruthTable::rebuild_keeping(&t, spec2);
         assert_eq!(t2.state(1), ColState::Hidden);

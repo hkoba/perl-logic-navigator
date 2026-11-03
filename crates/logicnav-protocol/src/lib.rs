@@ -31,7 +31,7 @@ pub use inspect_core::passes::logic::{self, Identity, LogicSpec, RangeLogic};
 pub use inspect_core::passes::{StmtSpan, statement_tree};
 
 /// Version of this protocol, exchanged by `hello`.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// One request line.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

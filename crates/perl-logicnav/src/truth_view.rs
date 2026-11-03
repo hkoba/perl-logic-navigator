@@ -451,12 +451,16 @@ fn identity_label(i: Identity) -> &'static str {
 }
 
 /// A cell: `T` / `F`, or with `text` the condition and its negation.
-fn cell_text(value: bool, text: Option<&str>) -> String {
+/// A cell: `T` / `F`, or the condition's text and, when false, its
+/// negation: the opposite comparison when there is one (`$x >= 0`),
+/// else `¬text`.
+fn cell_text(value: bool, text: Option<(&str, Option<&str>)>) -> String {
     match (text, value) {
         (None, true) => "T".into(),
         (None, false) => "F".into(),
-        (Some(t), true) => t.to_string(),
-        (Some(t), false) => format!("¬{t}"),
+        (Some((t, _)), true) => t.to_string(),
+        (Some((_, Some(neg))), false) => neg.to_string(),
+        (Some((t, None)), false) => format!("¬{t}"),
     }
 }
 
@@ -646,6 +650,8 @@ impl TruthWindow {
         let selected_row = self.truth_selected.as_ref().and_then(|a| table.row_of(a));
         let free: Vec<usize> = table.free_cols().to_vec();
         let texts: Vec<String> = free.iter().map(|&c| col_text(&spec.conds[c])).collect();
+        let negs: Vec<Option<String>> =
+            free.iter().map(|&c| spec.cond_negs.get(c).cloned().flatten().map(|t| col_text(&t))).collect();
         let full_width: usize = texts.iter().map(|t| t.chars().count() + 3).sum();
         // few, short conditions: headers in full and, unless told
         // otherwise, the condition text / ¬text in the cells (which
@@ -657,7 +663,18 @@ impl TruthWindow {
         let widths: Vec<usize> = if diagonal {
             vec![1; free.len()]
         } else {
-            texts.iter().map(|t| t.chars().count().max(1) + usize::from(cell_texts)).collect()
+            texts
+                .iter()
+                .zip(&negs)
+                .map(|(t, n)| {
+                    let len = t.chars().count().max(1);
+                    if !cell_texts {
+                        return len;
+                    }
+                    // room for the negation: the opposite comparison, or `¬`
+                    len.max(n.as_ref().map_or(len + 1, |n| n.chars().count()))
+                })
+                .collect()
         };
         // width of one character of the table's monospace text
         let advance = {
@@ -1057,7 +1074,10 @@ impl TruthWindow {
                                 .iter()
                                 .zip(&widths)
                                 .enumerate()
-                                .map(|(j, (v, w))| pad(&cell_text(*v, cell_texts.then(|| texts[j].as_str())), *w))
+                                .map(|(j, (v, w))| {
+                                    let text = cell_texts.then(|| (texts[j].as_str(), negs[j].as_deref()));
+                                    pad(&cell_text(*v, text), *w)
+                                })
                                 .collect();
                             let cell = table.outcome(r).clone();
                             let label = table.cell_label(r, cell_style);
@@ -1248,8 +1268,9 @@ mod tests {
     fn cells_spell_the_condition_or_its_negation() {
         assert_eq!(cell_text(true, None), "T");
         assert_eq!(cell_text(false, None), "F");
-        assert_eq!(cell_text(true, Some("$x > 1")), "$x > 1");
-        assert_eq!(cell_text(false, Some("$x > 1")), "¬$x > 1");
+        assert_eq!(cell_text(true, Some(("$x > 1", Some("$x <= 1")))), "$x > 1");
+        assert_eq!(cell_text(false, Some(("$x > 1", Some("$x <= 1")))), "$x <= 1");
+        assert_eq!(cell_text(false, Some(("$x", None))), "¬$x");
     }
 
     #[test]
