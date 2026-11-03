@@ -54,7 +54,7 @@ panel); the GUI talks to the worker over a control socket.
 | `ctrl-o`, `ctrl-p` | show / hide the OpTree, the program output |
 | double-click an op (tree mode) | collapse / expand |
 | `escape` | clear the selection (and close the menu) |
-| `save session` chip in the source title, or `ctrl-s` | save the session as `<script>.logicnav.json` next to the script (never done on its own): perl's arguments and `--env`, the working directory, the breakpoints and the truth-table windows with their column states. `--session` restores it; a line that moved is found again by its text, and a breakpoint in a file the program `require`s or `eval`s while running is placed when that code is compiled (shown as `○` until then) |
+| `save session` chip in the source title, or `ctrl-s` | save the session as `<script>.logicnav.json` next to the script (never done on its own): perl's arguments and `--env`, the working directory, the breakpoints and the truth-table windows with their column states. `--session` restores it; a line that moved is found again by its text, and a breakpoint in a file the program `require`s or `eval`s while running is placed when that code is compiled (shown as `○` until then). The line the program was stopped at is saved too: the next run stops there once more, which is when a truth table saved in an anonymous sub of a string eval can open (the worker knows such a sub only while it is on the stack) |
 | `ctrl-q` | quit (closing the main window quits too) |
 
 ### In a truth-table window
