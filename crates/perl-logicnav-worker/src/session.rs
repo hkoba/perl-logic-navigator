@@ -11,17 +11,20 @@
 //! `perldb.rs`). A `continue` / `step` answers, then returns from the
 //! nested loop so perl goes on.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::mem::ManuallyDrop;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use inspect_capture::dbsrc;
 use inspect_core::passes::{self, logic};
 use libperl_rs::{Cv, Op, Perl, perl_call};
 use logicnav_protocol::{
-    BreakpointParams, BreakpointResult, Call, ClearBreakpointParams, EventKind, FileInfo, FileKind,
-    HelloResult, IrResult, LoadParams, LoadResult, LogLevel, LogicRangeParams, LogicRangeResult,
-    PROTOCOL_VERSION, PerlInfo, Request, Response, SourceOrigin, SourceParams, SourceResult,
-    StopReason, StoppedParams, SubRef, SubsParams,
+    BreakpointInfo, BreakpointParams, BreakpointResult, BreakpointSpec, BreakpointSpecResult, Call,
+    ClearBreakpointParams, EventKind, FileInfo, FileKey, FileKind, HelloResult, IrResult, LoadParams,
+    LoadResult, Location, LogLevel, LogicRangeParams, LogicRangeResult, PROTOCOL_VERSION, PerlInfo,
+    Request, Response, SourceOrigin, SourceParams, SourceResult, StopReason, StoppedParams, SubRef,
+    SubsParams, eval_name, relocate,
 };
 use serde_json::Value;
 
@@ -63,6 +66,15 @@ struct Breakpoint {
     file: String,
     line: u32,
     op: *mut libperl_rs::OP,
+    /// The spec it was placed from (`set_breakpoint_spec`), if any.
+    spec: Option<BreakpointSpec>,
+}
+
+/// A breakpoint whose file is not compiled yet; placed by the compile
+/// hook (`perldb::ck_leaveeval` → [`Session::on_unit_compiled`]).
+struct Pending {
+    id: u64,
+    spec: BreakpointSpec,
 }
 
 pub struct Session {
@@ -79,7 +91,11 @@ pub struct Session {
     phase: Phase,
     after: After,
     breakpoints: Vec<Breakpoint>,
+    pending: Vec<Pending>,
     next_breakpoint: u64,
+    /// `fs::canonicalize` of file names as first seen: the program may
+    /// `chdir`, and `$0` / `%INC` values can be relative.
+    canon_cache: HashMap<String, Option<PathBuf>>,
     step: Option<Step>,
     /// The program was started with a step: the first stop is `entry`.
     entry_pending: bool,
@@ -98,7 +114,9 @@ impl Session {
             phase: Phase::Unloaded,
             after: After::Nothing,
             breakpoints: Vec::new(),
+            pending: Vec::new(),
             next_breakpoint: 1,
+            canon_cache: HashMap::new(),
             step: None,
             entry_pending: false,
         }
@@ -227,7 +245,9 @@ impl Session {
                 ok(Value::Null)
             }
             Call::SetBreakpoint(p) => ok(self.set_breakpoint(p)?),
+            Call::SetBreakpointSpec(p) => ok(self.set_breakpoint_spec(p)?),
             Call::ClearBreakpoint(p) => ok(self.clear_breakpoint(p)?),
+            Call::Breakpoints => ok(self.breakpoint_list()),
             Call::CallSub(p) => {
                 let perl = self.require_callable()?;
                 let r = calls::call_sub(perl, &p.name, &p.args)?;
@@ -320,9 +340,9 @@ impl Session {
     fn run_program(&mut self) {
         let Some(my_perl) = self.perl.as_ref().map(|p| p.as_ptr()) else { return };
         self.phase = Phase::Running;
-        perldb::set_session(self as *mut Session);
+        perldb::set_running(true);
         let rc = unsafe { libperl_rs::perl_run(my_perl) };
-        perldb::set_session(std::ptr::null_mut());
+        perldb::set_running(false);
         self.phase = Phase::Exited(rc);
         self.step = None;
         self.entry_pending = false;
@@ -389,37 +409,210 @@ impl Session {
         }
     }
 
+    /// The interpreter as a handle that does not borrow the session, for
+    /// the methods that edit the breakpoint tables while reading perl.
+    fn perl_handle(&self) -> Result<ManuallyDrop<Perl>, String> {
+        let p = self.perl()?.as_ptr();
+        // SAFETY: the same interpreter `self.perl` owns; never dropped here.
+        Ok(ManuallyDrop::new(unsafe { Perl::from_raw_unchecked(p) }))
+    }
+
     fn set_breakpoint(&mut self, p: BreakpointParams) -> Result<BreakpointResult, String> {
-        let perl = self.require_callable()?;
-        let (line, op) = perldb::line_cop(perl, &p.file, p.line)
+        self.require_callable()?;
+        let perl = self.perl_handle()?;
+        let (line, op) = perldb::line_cop(&perl, &p.file, p.line)
             .ok_or_else(|| format!("no statement at or after {}:{}", p.file, p.line))?;
         if let Some(b) = self.breakpoints.iter().find(|b| b.op == op) {
             return Ok(BreakpointResult { id: b.id, line: b.line });
         }
-        perldb::set_break_flag(op, true);
         let id = self.next_breakpoint;
         self.next_breakpoint += 1;
-        self.breakpoints.push(Breakpoint {
-            id,
-            file: p.file,
-            line,
-            op,
-        });
+        let line = self.install_at(&perl, id, &p.file, line, None)?;
         Ok(BreakpointResult { id, line })
     }
 
+    /// Place breakpoint `id` on `line` of `file` (or the next statement
+    /// line) and record it. The line it landed on.
+    fn install_at(
+        &mut self,
+        perl: &Perl,
+        id: u64,
+        file: &str,
+        line: u32,
+        spec: Option<BreakpointSpec>,
+    ) -> Result<u32, String> {
+        let (line, op) = perldb::line_cop(perl, file, line)
+            .ok_or_else(|| format!("no statement at or after {file}:{line}"))?;
+        perldb::set_break_flag(op, true);
+        self.breakpoints.push(Breakpoint {
+            id,
+            file: file.to_string(),
+            line,
+            op,
+            spec,
+        });
+        Ok(line)
+    }
+
     fn clear_breakpoint(&mut self, p: ClearBreakpointParams) -> Result<Value, String> {
+        if let Some(pos) = self.pending.iter().position(|b| b.id == p.id) {
+            self.pending.remove(pos);
+            return Ok(Value::Null);
+        }
         let pos = self
             .breakpoints
             .iter()
             .position(|b| b.id == p.id)
             .ok_or_else(|| format!("no breakpoint {}", p.id))?;
         let b = self.breakpoints.remove(pos);
-        if !self.breakpoints.iter().any(|o| o.op == b.op) {
+        if !self.breakpoints.iter().any(|o| o.op == b.op)
+            && self.perl.as_ref().is_some_and(|perl| perldb::cop_is_live(perl, &b.file, b.line, b.op))
+        {
             perldb::set_break_flag(b.op, false);
         }
-        let _ = &b.file;
         Ok(Value::Null)
+    }
+
+    fn breakpoint_list(&self) -> Vec<BreakpointInfo> {
+        let placed = self.breakpoints.iter().map(|b| BreakpointInfo {
+            id: b.id,
+            location: Some(Location {
+                file: b.file.clone(),
+                line: b.line,
+            }),
+            spec: b.spec.clone(),
+        });
+        let pending = self.pending.iter().map(|p| BreakpointInfo {
+            id: p.id,
+            location: None,
+            spec: Some(p.spec.clone()),
+        });
+        placed.chain(pending).collect()
+    }
+
+    // --------------------------------------------- breakpoints by spec
+
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// Place a breakpoint where its spec says, now if its file is
+    /// compiled; else remember it for [`Self::on_unit_compiled`].
+    fn set_breakpoint_spec(&mut self, spec: BreakpointSpec) -> Result<BreakpointSpecResult, String> {
+        self.require_callable()?;
+        let perl = self.perl_handle()?;
+        let id = self.next_breakpoint;
+        self.next_breakpoint += 1;
+        let candidates: Vec<String> = match &spec.key {
+            FileKey::Path { .. } => self.files()?.into_iter().map(|f| f.path).collect(),
+            FileKey::Eval { line, .. } => {
+                let mut evals: Vec<(u32, String)> = dbsrc::known_files(&perl)
+                    .into_iter()
+                    .filter_map(|f| {
+                        let d = eval_name(&f)?.1.abs_diff(*line);
+                        Some((d, f))
+                    })
+                    .collect();
+                evals.sort();
+                evals.into_iter().map(|(_, f)| f).collect()
+            }
+        };
+        for unit in candidates {
+            if let Some(line) = self.locate_spec(&perl, &spec, &unit) {
+                let line = self.install_at(&perl, id, &unit, line, Some(spec))?;
+                return Ok(BreakpointSpecResult {
+                    id,
+                    resolved: Some(Location { file: unit, line }),
+                });
+            }
+        }
+        self.pending.push(Pending { id, spec });
+        Ok(BreakpointSpecResult { id, resolved: None })
+    }
+
+    /// The compile hook: `unit` (a file, or an eval's `(eval N)[…]`) has
+    /// just been compiled and not yet run. Place the pending breakpoints
+    /// that belong to it.
+    pub(crate) fn on_unit_compiled(&mut self, perl: &Perl, unit: &str) {
+        let mut i = 0;
+        while i < self.pending.len() {
+            let spec = self.pending[i].spec.clone();
+            let Some(line) = self.locate_spec(perl, &spec, unit) else {
+                i += 1;
+                continue;
+            };
+            let id = self.pending[i].id;
+            match self.install_at(perl, id, unit, line, Some(spec)) {
+                Ok(line) => {
+                    self.pending.remove(i);
+                    self.transport.event(EventKind::BreakpointResolved {
+                        id,
+                        file: unit.to_string(),
+                        line,
+                    });
+                }
+                Err(e) => {
+                    self.transport.log(LogLevel::Warn, format!("breakpoint {id} stays pending: {e}"));
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    /// The line of `unit` that `spec` names, if `unit` is the spec's
+    /// file and its anchor is found there. An `Eval` spec naming a sub
+    /// that exists must find it in this unit (the same code evaluated
+    /// elsewhere is another unit).
+    fn locate_spec(&mut self, perl: &Perl, spec: &BreakpointSpec, unit: &str) -> Option<u32> {
+        if !self.key_matches_unit(&spec.key, unit) {
+            return None;
+        }
+        let lines: Vec<String> = dbsrc::file_source_lines(perl, unit)?
+            .into_iter()
+            .skip(1)
+            .map(|l| l.unwrap_or_default().trim_end_matches(['\n', '\r']).to_string())
+            .collect();
+        let line = relocate(&lines, &spec.anchor)?;
+        if let FileKey::Eval { sub: Some(name), .. } = &spec.key
+            && let Some(cv) = perldb::find_cv(perl, name)
+        {
+            if cv.file().as_deref() != Some(unit) {
+                return None;
+            }
+            if let Some((a, b)) = inspect_capture::cv_lines(perl, cv)
+                && !(a..=b).contains(&line)
+            {
+                return None;
+            }
+        }
+        Some(line)
+    }
+
+    fn key_matches_unit(&mut self, key: &FileKey, unit: &str) -> bool {
+        match key {
+            FileKey::Path { path } => self.same_file(path, unit),
+            FileKey::Eval { host, .. } => eval_name(unit).is_some_and(|(h, _)| self.same_file(host, h)),
+        }
+    }
+
+    /// The same name, or names of the same file on disk.
+    fn same_file(&mut self, a: &str, b: &str) -> bool {
+        if a == b {
+            return true;
+        }
+        match (self.canon_of(a), self.canon_of(b)) {
+            (Some(x), Some(y)) => x == y,
+            _ => false,
+        }
+    }
+
+    fn canon_of(&mut self, name: &str) -> Option<PathBuf> {
+        if let Some(c) = self.canon_cache.get(name) {
+            return c.clone();
+        }
+        let c = std::fs::canonicalize(name).ok();
+        self.canon_cache.insert(name.to_string(), c.clone());
+        c
     }
 
     // ------------------------------------------------------------ loading
@@ -458,8 +651,9 @@ impl Session {
         self.perl = Some(perl);
         self.phase = Phase::Loaded(rc);
         let files = if rc == 0 {
+            let me: *mut Session = self;
             let perl = self.perl.as_ref().expect("just set");
-            perldb::install(perl);
+            perldb::install(perl, me);
             self.lib_dirs = lib_dirs(perl);
             self.index.refresh(perl);
             self.files()?
@@ -626,9 +820,7 @@ impl Session {
 
 /// `(eval N)[file:line]` → `file`.
 fn eval_host_file(name: &str) -> Option<&str> {
-    let rest = name.strip_prefix("(eval ")?;
-    let inner = rest.split_once('[')?.1.strip_suffix(']')?;
-    Some(inner.rsplit_once(':')?.0)
+    eval_name(name).map(|(host, _)| host)
 }
 
 /// perl's library directories from `%Config`, longest first so that a

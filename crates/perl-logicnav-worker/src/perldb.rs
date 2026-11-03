@@ -18,6 +18,7 @@
 
 use std::cell::Cell;
 use std::ffi::{CStr, CString};
+use std::mem::ManuallyDrop;
 
 use inspect_capture::subs;
 use libperl_rs::{Cop, Cv, Perl, perl_call, xs_sub};
@@ -28,23 +29,28 @@ use crate::index::Index;
 use crate::session::Session;
 
 thread_local! {
-    /// The session `DB::DB` reports to; null outside `perl_run`.
+    /// The session the hooks report to (set by [`install`]; the session
+    /// lives in `main`'s frame for the life of the process).
     static SESSION: Cell<*mut Session> = const { Cell::new(std::ptr::null_mut()) };
+    /// Inside `perl_run`: only then is a statement a possible stop.
+    static RUNNING: Cell<bool> = const { Cell::new(false) };
     /// Set while a stop is being served: statements executed by
     /// `eval_string` / `call_sub` at a stop re-enter `DB::DB` and must
     /// not nest another stop.
     static BUSY: Cell<bool> = const { Cell::new(false) };
+    /// The `PL_check[OP_LEAVEEVAL]` entry [`ck_leaveeval`] replaced.
+    static NEXT_CK_LEAVEEVAL: Cell<sys::Perl_check_t> = const { Cell::new(None) };
 }
 
-pub fn set_session(s: *mut Session) {
-    SESSION.set(s);
+pub fn set_running(on: bool) {
+    RUNNING.set(on);
     BUSY.set(false);
 }
 
 /// Called by `pp_dbstate` (no arguments, `PUSHMARK` done by perl).
 #[xs_sub]
 fn DB(my_perl: &Perl) {
-    if BUSY.get() {
+    if BUSY.get() || !RUNNING.get() {
         return;
     }
     let sess = SESSION.get();
@@ -52,15 +58,39 @@ fn DB(my_perl: &Perl) {
         return;
     }
     BUSY.set(true);
-    // SAFETY: `SESSION` is set by `Session::run_program` for the
-    // duration of `perl_run`, whose frame owns the session.
+    // SAFETY: `SESSION` points at the session that owns this
+    // interpreter; `RUNNING` is set by `Session::run_program` for the
+    // duration of `perl_run`, whose frame is above the session's.
     unsafe { (*sess).on_dbstate(my_perl) };
     BUSY.set(false);
 }
 
-/// Register the XS `DB::DB` (after `perl_parse`). The preamble's stub is
-/// redefined silently: `WARN_REDEFINE` is off for the one call.
-pub fn install(perl: &Perl) {
+/// `PL_check[OP_LEAVEEVAL]`: `Perl_newPROG` builds this op once for every
+/// compiled unit (a string eval, `eval_sv`, `require`, `do FILE`) after
+/// every statement of the unit has its COP recorded in `@{"_<unit"}` and
+/// before any of it runs. The right moment to place the breakpoints that
+/// wait for the unit. Runs whatever the session is doing (compiling at a
+/// stop, too), so it only touches the breakpoint tables: no requests, no
+/// perl code.
+unsafe extern "C" fn ck_leaveeval(my_perl: *mut sys::PerlInterpreter, o: *mut sys::OP) -> *mut sys::OP {
+    let sess = SESSION.get();
+    // SAFETY: see `DB`; `on_unit_compiled` reads perl state only.
+    if !sess.is_null() && unsafe { (*sess).has_pending() } {
+        let unit = _cstr(unsafe { thx::CopFILE(my_perl, sys::PL_compiling_ptr!(my_perl)) });
+        let perl = ManuallyDrop::new(unsafe { Perl::from_raw_unchecked(my_perl) });
+        unsafe { (*sess).on_unit_compiled(&perl, &unit) };
+    }
+    match NEXT_CK_LEAVEEVAL.get() {
+        Some(next) => unsafe { next(my_perl, o) },
+        None => o,
+    }
+}
+
+/// Register the XS `DB::DB` and the compile hook (after `perl_parse`).
+/// The preamble's stub is redefined silently: `WARN_REDEFINE` is off for
+/// the one call.
+pub fn install(perl: &Perl, session: *mut Session) {
+    SESSION.set(session);
     let my_perl = perl.as_ptr();
     unsafe {
         let curcop = sys::PL_curcop!(my_perl);
@@ -71,6 +101,9 @@ pub fn install(perl: &Perl) {
             Perl_newXS(c"DB::DB".as_ptr(), Some(DB), c"perl-logicnav-worker".as_ptr())
         );
         (*curcop).cop_warnings = saved;
+        NEXT_CK_LEAVEEVAL.with(|next| {
+            thx::Perl_wrap_op_checker(my_perl, sys::opcode::OP_LEAVEEVAL as sys::Optype, Some(ck_leaveeval), next.as_ptr())
+        });
     }
 }
 
@@ -139,6 +172,14 @@ pub fn set_break_flag(op: *mut sys::OP, on: bool) {
 
 pub fn has_break_flag(op: *const sys::OP) -> bool {
     unsafe { (*op).op_flags as u32 & sys::OPf_SPECIAL != 0 }
+}
+
+/// Whether the statement op at `file:line` is still `op`: perl zeroes the
+/// line's slot in `@{"_<file"}` when it frees the COP (an eval's code
+/// goes when the eval's scope ends), so a mismatch means `op` is gone and
+/// must not be written to.
+pub fn cop_is_live(perl: &Perl, file: &str, line: u32, op: *const sys::OP) -> bool {
+    line_cop(perl, file, line).is_some_and(|(l, o)| l == line && std::ptr::eq(o, op))
 }
 
 /// Where execution is: `PL_curcop` as (file, line).
@@ -276,7 +317,6 @@ pub fn find_cv(perl: &Perl, name: &str) -> Option<Cv> {
     subs::find_cv(perl, name)
 }
 
-#[allow(dead_code)]
 fn _cstr(p: *const std::os::raw::c_char) -> String {
     if p.is_null() {
         return String::new();

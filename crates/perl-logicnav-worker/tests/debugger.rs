@@ -182,3 +182,118 @@ fn assigning_dollar_zero_does_not_crash() {
     assert_eq!(w.call(Call::Shutdown).unwrap(), Value::Null);
     assert!(w.child.wait().expect("wait").success());
 }
+
+fn anchor(line: u32, text: &str) -> Anchor {
+    Anchor {
+        line,
+        text: vec![text.to_string()],
+        before: vec![],
+        after: vec![],
+    }
+}
+
+/// Breakpoints given by spec wait for their file: a run-time `require`,
+/// a string eval defining a named sub, one with top-level code only. They
+/// are placed when the unit is compiled, before it runs, without a stop
+/// in between; a moved anchor is found again; a spec can name a file by
+/// another spelling of its path.
+#[test]
+fn pending_specs_resolve_at_load() {
+    let dir = format!("{}/../../examples/perl", env!("CARGO_MANIFEST_DIR"));
+    let script = format!("{dir}/dynamic.pl");
+    let mut w = Worker::start(&[&script]);
+    let _: HelloResult = w.ok(Call::Hello(HelloParams {
+        protocol_version: PROTOCOL_VERSION,
+    }));
+    let load: LoadResult = w.ok(Call::Load(LoadParams::default()));
+    assert_eq!(load.rc, 0);
+    let path = |p: &str| FileKey::Path { path: p.to_string() };
+    let eval_key = |line: u32, sub: Option<&str>| FileKey::Eval {
+        host: script.clone(),
+        line,
+        sub: sub.map(String::from),
+    };
+
+    // nothing of this is compiled yet: all pending
+    let a: BreakpointSpecResult = w.ok(Call::SetBreakpointSpec(BreakpointSpec {
+        key: path(&format!("{dir}/lib/Dyn.pm")),
+        anchor: anchor(7, "my $m = $n * 2;"),
+    }));
+    assert_eq!(a.resolved, None);
+    let b: BreakpointSpecResult = w.ok(Call::SetBreakpointSpec(BreakpointSpec {
+        key: eval_key(32, Some("main::evsub")),
+        anchor: anchor(3, "    my $w = $v + 1;"),
+    }));
+    assert_eq!(b.resolved, None);
+    let c: BreakpointSpecResult = w.ok(Call::SetBreakpointSpec(BreakpointSpec {
+        key: eval_key(34, None),
+        anchor: anchor(3, "$f->(4);"),
+    }));
+    assert_eq!(c.resolved, None);
+    let d: BreakpointSpecResult = w.ok(Call::SetBreakpointSpec(BreakpointSpec {
+        key: path(&format!("{dir}/lib/Nope.pm")),
+        anchor: anchor(1, "package Nope;"),
+    }));
+    let list: Vec<BreakpointInfo> = w.ok(Call::Breakpoints);
+    assert_eq!(list.len(), 4);
+    assert!(list.iter().all(|i| i.location.is_none() && i.spec.is_some()), "{list:?}");
+    // a pending one clears like any other
+    w.ok::<Value>(Call::ClearBreakpoint(ClearBreakpointParams { id: d.id }));
+    assert!(w.call(Call::ClearBreakpoint(ClearBreakpointParams { id: d.id })).is_err());
+
+    // the require compiles Dyn.pm: the breakpoint lands before it runs
+    w.ok::<Value>(Call::Run);
+    let (id, dyn_file, line) = w.resolved();
+    assert_eq!((id, line), (a.id, 7));
+    assert!(dyn_file.ends_with("/lib/Dyn.pm"), "{dyn_file}");
+    let s = w.stopped();
+    assert_eq!((s.file.as_str(), s.line, s.reason), (dyn_file.as_str(), 7, StopReason::Breakpoint));
+    assert_eq!(s.sub_ref, Some(named("Dyn::twice")));
+    let out = w.stdout_until(|o| o.contains("loading\n"));
+    assert_eq!(out, "loading\n", "no stop before the require");
+
+    // now the file is known: another spelling of its path resolves at once,
+    // and the anchor is found two lines away from where it was saved
+    let e: BreakpointSpecResult = w.ok(Call::SetBreakpointSpec(BreakpointSpec {
+        key: path(&format!("{dir}/lib/../lib/Dyn.pm")),
+        anchor: anchor(9, "my $m = $n * 2;"),
+    }));
+    assert_eq!(
+        e.resolved,
+        Some(Location {
+            file: dyn_file.clone(),
+            line: 7
+        })
+    );
+    w.ok::<Value>(Call::ClearBreakpoint(ClearBreakpointParams { id: e.id }));
+    let list: Vec<BreakpointInfo> = w.ok(Call::Breakpoints);
+    let placed: Vec<u64> = list.iter().filter(|i| i.location.is_some()).map(|i| i.id).collect();
+    let pending: Vec<u64> = list.iter().filter(|i| i.location.is_none()).map(|i| i.id).collect();
+    assert_eq!((placed, pending), (vec![a.id], vec![b.id, c.id]));
+
+    // the eval defining evsub: placed at compile time, hit when evsub runs
+    w.ok::<Value>(Call::Continue);
+    let (id, ev_file, line) = w.resolved();
+    assert_eq!((id, line), (b.id, 3));
+    assert!(ev_file.starts_with("(eval ") && ev_file.ends_with(&format!(")[{script}:32]")), "{ev_file}");
+    let s = w.stopped();
+    assert_eq!((s.file.as_str(), s.line), (ev_file.as_str(), 3));
+    assert_eq!(s.sub_ref, Some(named("main::evsub")));
+
+    // the eval with top-level code only: placed before its body runs
+    w.ok::<Value>(Call::Continue);
+    let (id, ev_file, line) = w.resolved();
+    assert_eq!((id, line), (c.id, 3));
+    assert!(ev_file.ends_with(&format!(")[{script}:34]")), "{ev_file}");
+    let s = w.stopped();
+    assert_eq!((s.file.as_str(), s.line), (ev_file.as_str(), 3));
+
+    w.ok::<Value>(Call::Continue);
+    assert_eq!(w.exited(), 0);
+    let out = w.stdout_until(|o| o.contains("7\n"));
+    assert_eq!(out, "loading\n10\n4\n7\n");
+    let list: Vec<BreakpointInfo> = w.ok(Call::Breakpoints);
+    assert_eq!(list.len(), 3, "all three placed; none pending: {list:?}");
+    w.ok::<Value>(Call::Shutdown);
+    w.child.wait().unwrap();
+}

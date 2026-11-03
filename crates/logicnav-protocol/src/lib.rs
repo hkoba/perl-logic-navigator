@@ -31,7 +31,7 @@ pub use inspect_core::passes::logic::{self, Identity, LogicSpec, RangeLogic};
 pub use inspect_core::passes::{StmtSpan, statement_tree};
 
 /// Version of this protocol, exchanged by `hello`.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// One request line.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -74,7 +74,15 @@ pub enum Call {
     /// Place a breakpoint on `line` of `file`, or on the next line of it
     /// that holds a statement.
     SetBreakpoint(BreakpointParams),
+    /// A breakpoint described by where its line is (file key + anchor
+    /// text) rather than by a bare line: placed at once if the file is
+    /// compiled, else kept pending and placed when it is
+    /// (`breakpoint_resolved` follows). Answers [`BreakpointSpecResult`].
+    SetBreakpointSpec(BreakpointSpec),
+    /// Clears a placed or a pending breakpoint.
     ClearBreakpoint(ClearBreakpointParams),
+    /// Every breakpoint the worker holds, placed ones first.
+    Breakpoints,
     /// Call a named sub with arguments given as perl expressions.
     CallSub(CallSubParams),
     /// `eval` a string. At a stop it sees the lexicals of the stopped
@@ -145,6 +153,9 @@ pub enum EventKind {
     Stopped(StoppedParams),
     /// Subs that appeared / disappeared since the last listing.
     NewSubs { added: Vec<SubInfo>, removed: Vec<SubRef> },
+    /// A pending breakpoint (`set_breakpoint_spec`) was placed: its
+    /// file was just compiled.
+    BreakpointResolved { id: u64, file: String, line: u32 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -377,6 +388,167 @@ pub struct BreakpointResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClearBreakpointParams {
     pub id: u64,
+}
+
+/// Which file a saved location belongs to, in a form that survives a
+/// restart of the program.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FileKey {
+    /// A file perl read: its name as perl knows it (`$0`, a `%INC` value).
+    Path { path: String },
+    /// A string eval, `(eval N)[host:line]`: `N` changes from run to run,
+    /// so it is found again by its host file, the line of the `eval` (a
+    /// hint: it may have moved) and, when known, the named sub around the
+    /// location.
+    Eval {
+        host: String,
+        line: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sub: Option<String>,
+    },
+}
+
+impl FileKey {
+    /// The key of a file as perl names it.
+    pub fn of(file: &str) -> FileKey {
+        match eval_name(file) {
+            Some((host, line)) => FileKey::Eval {
+                host: host.to_string(),
+                line,
+                sub: None,
+            },
+            None => FileKey::Path { path: file.to_string() },
+        }
+    }
+
+    pub fn display(&self) -> String {
+        match self {
+            FileKey::Path { path } => path.clone(),
+            FileKey::Eval { host, line, sub: None } => format!("(eval)[{host}:{line}]"),
+            FileKey::Eval { host, line, sub: Some(s) } => format!("(eval)[{host}:{line}] {s}"),
+        }
+    }
+}
+
+/// `(eval N)[host:line]` → `(host, line)`.
+pub fn eval_name(name: &str) -> Option<(&str, u32)> {
+    let rest = name.strip_prefix("(eval ")?;
+    let inner = rest.split_once('[')?.1.strip_suffix(']')?;
+    let (host, line) = inner.rsplit_once(':')?;
+    Some((host, line.parse().ok()?))
+}
+
+/// A location by its text, so that it can be found again after the file
+/// was edited: the lines themselves and up to [`Anchor::CONTEXT`] lines
+/// each side. Lines are compared with their surrounding whitespace
+/// trimmed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Anchor {
+    /// Where the text was (1-based) when saved.
+    pub line: u32,
+    /// The anchored lines (one for a breakpoint, a whole range for a
+    /// truth table).
+    pub text: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
+}
+
+impl Anchor {
+    pub const CONTEXT: usize = 2;
+
+    /// `count` lines of `lines` (line 1 first) from `line` on, with
+    /// their context. None when the range is not in the file.
+    pub fn at(lines: &[String], line: u32, count: usize) -> Option<Anchor> {
+        let start = line.checked_sub(1)? as usize;
+        let end = start.checked_add(count.max(1))?;
+        if end > lines.len() {
+            return None;
+        }
+        let before = lines[start.saturating_sub(Self::CONTEXT)..start].to_vec();
+        let after = lines[end..(end + Self::CONTEXT).min(lines.len())].to_vec();
+        Some(Anchor {
+            line,
+            text: lines[start..end].to_vec(),
+            before,
+            after,
+        })
+    }
+}
+
+/// Where `anchor` is in `lines` (line 1 first) now: at its saved line if
+/// the text is still there; else the nearest place the whole text
+/// matches (ties: the most context lines matching, then the earlier
+/// one); else the same for the first line of the text alone.
+pub fn relocate(lines: &[String], anchor: &Anchor) -> Option<u32> {
+    let text: Vec<&str> = anchor.text.iter().map(|s| s.trim()).collect();
+    if text.first().is_none_or(|t| t.is_empty()) {
+        return None;
+    }
+    let at = |i: usize| lines.get(i).map(|l| l.trim()).unwrap_or("");
+    let full = |i: usize| i + text.len() <= lines.len() && text.iter().enumerate().all(|(k, t)| at(i + k) == *t);
+    let want = anchor.line.checked_sub(1)? as usize;
+    if full(want) {
+        return Some(anchor.line);
+    }
+    let context = |i: usize| {
+        let before = anchor
+            .before
+            .iter()
+            .rev()
+            .enumerate()
+            .filter(|(k, s)| i.checked_sub(k + 1).is_some_and(|j| at(j) == s.trim()))
+            .count();
+        let after = anchor
+            .after
+            .iter()
+            .enumerate()
+            .filter(|(k, s)| at(i + text.len() + k) == s.trim())
+            .count();
+        before + after
+    };
+    let best = |matches: &dyn Fn(usize) -> bool| {
+        (0..lines.len())
+            .filter(|&i| matches(i))
+            .min_by_key(|&i| ((i as i64 - want as i64).unsigned_abs(), usize::MAX - context(i), i))
+            .map(|i| i as u32 + 1)
+    };
+    best(&full).or_else(|| best(&|i| at(i) == text[0]))
+}
+
+/// A breakpoint by location: see [`Call::SetBreakpointSpec`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BreakpointSpec {
+    pub key: FileKey,
+    pub anchor: Anchor,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Location {
+    pub file: String,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BreakpointSpecResult {
+    pub id: u64,
+    /// Where it was placed; None while pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved: Option<Location>,
+}
+
+/// One entry of [`Call::Breakpoints`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BreakpointInfo {
+    pub id: u64,
+    /// None: pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<Location>,
+    /// The spec it was placed from, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<BreakpointSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -678,5 +850,69 @@ mod tests {
             json!({"kind":"named","name":"main::f"})
         );
         assert_eq!(serde_json::to_value(SubRef::Main).unwrap(), json!({"kind":"main"}));
+    }
+
+    fn lines(s: &str) -> Vec<String> {
+        s.lines().map(String::from).collect()
+    }
+
+    #[test]
+    fn anchor_at_takes_context() {
+        let l = lines("a\nb\nc\nd\ne\nf");
+        let a = Anchor::at(&l, 3, 2).unwrap();
+        assert_eq!((a.line, a.text, a.before, a.after), (3, lines("c\nd"), lines("a\nb"), lines("e\nf")));
+        let a = Anchor::at(&l, 1, 1).unwrap();
+        assert_eq!((a.before.len(), a.after), (0, lines("b\nc")));
+        let a = Anchor::at(&l, 6, 1).unwrap();
+        assert_eq!((a.before, a.after.len()), (lines("d\ne"), 0));
+        assert!(Anchor::at(&l, 6, 2).is_none());
+        assert!(Anchor::at(&l, 0, 1).is_none());
+    }
+
+    #[test]
+    fn relocate_finds_moved_text() {
+        let orig = lines("sub f {\n  my $x = 1;\n  note();\n  return $x;\n}\n");
+        let a = Anchor::at(&orig, 3, 1).unwrap();
+        // unchanged: the saved line
+        assert_eq!(relocate(&orig, &a), Some(3));
+        // two lines inserted above: found by text, whitespace ignored
+        let moved = lines("# c\n# d\nsub f {\n  my $x = 1;\n      note();\n  return $x;\n}\n");
+        assert_eq!(relocate(&moved, &a), Some(5));
+        // several copies: the nearest to the saved line wins ...
+        let dup = lines("note();\nx\nx\nnote();\nx\nx\nx\nx\nnote();\n");
+        assert_eq!(relocate(&dup, &a), Some(4));
+        // ... unless the context tells them apart at the same distance
+        let tie = lines("note();\n  my $x = 1;\n  note();\n  return $x;\n");
+        let a2 = Anchor::at(&orig, 3, 1).unwrap();
+        let mut a2 = a2;
+        a2.line = 2;
+        assert_eq!(relocate(&tie, &a2), Some(3));
+        // gone: None; a blank anchor never matches
+        assert_eq!(relocate(&lines("a\nb\n"), &a), None);
+        let blank = Anchor { line: 1, text: lines(" "), before: vec![], after: vec![] };
+        assert_eq!(relocate(&lines(" \n \n"), &blank), None);
+    }
+
+    #[test]
+    fn relocate_range_falls_back_to_its_first_line() {
+        let orig = lines("if ($a) {\n  one();\n  two();\n}\n");
+        let a = Anchor::at(&orig, 1, 4).unwrap();
+        let edited = lines("\nif ($a) {\n  one();\n  three();\n}\n");
+        assert_eq!(relocate(&edited, &a), Some(2));
+        let a = Anchor::at(&orig, 2, 2).unwrap();
+        assert_eq!(relocate(&edited, &a), Some(3));
+    }
+
+    #[test]
+    fn file_key_wire_format() {
+        let k = FileKey::of("(eval 7)[lib/Foo.pm:12]");
+        assert_eq!(k, FileKey::Eval { host: "lib/Foo.pm".into(), line: 12, sub: None });
+        assert_eq!(serde_json::to_value(&k).unwrap(), json!({"kind":"eval","host":"lib/Foo.pm","line":12}));
+        let k = FileKey::of("lib/Foo.pm");
+        assert_eq!(serde_json::to_value(&k).unwrap(), json!({"kind":"path","path":"lib/Foo.pm"}));
+        assert_eq!(eval_name("(eval 3)[x.pl:4]"), Some(("x.pl", 4)));
+        assert_eq!(eval_name("(eval 3)"), None);
+        let r = Request { id: 1, call: Call::Breakpoints };
+        assert_eq!(serde_json::to_value(&r).unwrap(), json!({"id":1,"method":"breakpoints"}));
     }
 }

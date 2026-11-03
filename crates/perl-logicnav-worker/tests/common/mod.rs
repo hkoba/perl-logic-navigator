@@ -118,8 +118,29 @@ impl Worker {
         loop {
             match self.event() {
                 EventKind::Stopped(s) => return s,
-                EventKind::Log { .. } | EventKind::NewSubs { .. } => continue,
+                EventKind::Log { .. } | EventKind::NewSubs { .. } | EventKind::BreakpointResolved { .. } => continue,
                 other => panic!("expected a stop, got {other:?}"),
+            }
+        }
+    }
+
+    /// The next `breakpoint_resolved`; a stop before it is a failure.
+    pub fn resolved(&mut self) -> (u64, String, u32) {
+        loop {
+            match self.event() {
+                EventKind::BreakpointResolved { id, file, line } => return (id, file, line),
+                EventKind::Log { .. } | EventKind::NewSubs { .. } => continue,
+                other => panic!("expected a breakpoint to resolve, got {other:?}"),
+            }
+        }
+    }
+
+    pub fn exited(&mut self) -> i32 {
+        loop {
+            match self.event() {
+                EventKind::Exited { code } => return code,
+                EventKind::Log { .. } | EventKind::NewSubs { .. } => continue,
+                other => panic!("expected the exit, got {other:?}"),
             }
         }
     }
