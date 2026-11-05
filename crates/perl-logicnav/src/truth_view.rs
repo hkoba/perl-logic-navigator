@@ -474,8 +474,8 @@ fn band_center(advance: f32) -> f32 {
     advance * 0.5 + (BAND_DOWN - BAND_UP) * 0.5 * std::f32::consts::SQRT_2
 }
 
-/// The full condition text (and its line): the tooltip of a column.
-fn tip_div(text: SharedString, line: Option<u32>, t: &Theme) -> Div {
+/// The box every tooltip is drawn in (monospace, panel colours).
+pub(crate) fn tip_box(t: &Theme) -> Div {
     div()
         .bg(t.panel_bg)
         .border_1()
@@ -486,8 +486,31 @@ fn tip_div(text: SharedString, line: Option<u32>, t: &Theme) -> Div {
         .font_family(t.mono_font.clone())
         .text_size(px(FONT_PX))
         .text_color(t.fg)
+}
+
+/// The full condition text (and its line): the tooltip of a column.
+fn tip_div(text: SharedString, line: Option<u32>, t: &Theme) -> Div {
+    tip_box(t)
         .child(text)
         .when_some(line, |d, l| d.child(div().text_color(t.muted_fg).child(format!("L{l}"))))
+}
+
+/// A tooltip of several lines (the first one in the normal colour, the
+/// rest muted when `muted_rest`).
+pub(crate) struct LinesTip {
+    pub lines: Vec<SharedString>,
+    pub muted_rest: bool,
+}
+
+impl Render for LinesTip {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = Theme::get(cx);
+        let muted = t.muted_fg;
+        let rest = self.muted_rest;
+        tip_box(t).children(self.lines.iter().enumerate().map(|(i, l)| {
+            div().whitespace_nowrap().when(rest && i > 0, |d| d.text_color(muted)).child(l.clone())
+        }))
+    }
 }
 
 /// gpui tooltip view of a plain header column.

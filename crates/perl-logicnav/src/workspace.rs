@@ -26,7 +26,8 @@ use crate::session_file::{self, SavedTruth, SessionDoc, TruthSnapshot};
 use crate::settings::{Settings, WindowRect};
 use crate::theme::Theme;
 use crate::truth_table::CellStyle;
-use crate::truth_view::{TruthRestore, TruthWindow};
+use crate::sigs;
+use crate::truth_view::{LinesTip, TruthRestore, TruthWindow};
 use crate::util::{self, ConsoleRow, OpRow, RowClick, RowKind};
 use crate::worker_client::{self, Stream, WorkerClient, WorkerMsg};
 
@@ -467,13 +468,7 @@ impl Workspace {
         self.session.current_sub = Some(r.clone());
         self.session.selected_op = None;
         self.nav_cursor = None;
-        let call = match r {
-            SubRef::Main => Call::MainIr,
-            ref other => Call::SubIr(SubIrParams {
-                sub_ref: other.clone(),
-            }),
-        };
-        let Some(rx) = self.call(call) else { return };
+        let Some(rx) = self.call(self.ir_call(&r)) else { return };
         self.pending_ir = Some(cx.spawn(async move |this, cx| {
             let ir: Result<IrResult, String> = worker_client::typed(rx).await;
             this.update(cx, |ws, cx| {
@@ -492,6 +487,83 @@ impl Workspace {
             })
             .ok();
         }));
+    }
+
+    /// The request for a sub's op tree, argument spec and call checks,
+    /// with the helpers from the settings.
+    fn ir_call(&self, r: &SubRef) -> Call {
+        Call::SubIr(SubIrParams {
+            sub_ref: r.clone(),
+            symexec_helpers: self.settings.symexec_helpers.clone(),
+        })
+    }
+
+    /// Whether `ir` is of the file shown (the main program's tree names
+    /// no file: it is the main file).
+    fn ir_is_current_file(&self, ir: &IrResult) -> bool {
+        let file = ir.ir.file.as_deref().or(if ir.sub_ref == SubRef::Main { self.session.main_file.as_deref() } else { None });
+        file.is_some() && file == self.session.current_file.as_deref()
+    }
+
+    /// The argument-spec hint of the current sub, with the line of the
+    /// current file it goes on (the sub's first line) and its tooltip.
+    pub(crate) fn signature_hint(&self) -> Option<(u32, String, Vec<String>)> {
+        if !self.settings.show_signatures {
+            return None;
+        }
+        let ir = self.session.ir.as_ref()?;
+        if !self.ir_is_current_file(ir) {
+            return None;
+        }
+        let spec = ir.args.as_ref()?;
+        let text = sigs::short(spec);
+        if text.is_empty() {
+            return None;
+        }
+        Some((self.sub_head_line(ir)?, text, sigs::details(spec)))
+    }
+
+    /// The line the hint goes on: the `sub` line when it is found just
+    /// above the first statement (the tree knows only the statements'
+    /// lines), else the first statement's.
+    fn sub_head_line(&self, ir: &IrResult) -> Option<u32> {
+        let first = ir.ir.lines?.0;
+        let name = match &ir.sub_ref {
+            SubRef::Named { name } => name.rsplit("::").next().map(String::from),
+            _ => None,
+        };
+        let src = self.session.current_source()?;
+        let is_head = |line: u32| {
+            let text = src.lines.get(line as usize - 1).map(|l| l.trim_start()).unwrap_or("");
+            match &name {
+                Some(n) => text.starts_with("sub ") && text[4..].trim_start().starts_with(n.as_str()),
+                None => text.contains("sub ") || text.contains("sub{") || text.contains("sub("),
+            }
+        };
+        Some((first.saturating_sub(4).max(1)..=first).rev().find(|&l| is_head(l)).unwrap_or(first))
+    }
+
+    /// The marked calls of the current sub, by line of the current file:
+    /// the mark (`!` / `?`) and the tooltip lines of every marked call on
+    /// that line.
+    pub(crate) fn call_marks(&self) -> std::collections::HashMap<u32, (char, Vec<String>)> {
+        let mut out: std::collections::HashMap<u32, (char, Vec<String>)> = Default::default();
+        if !self.settings.show_signatures {
+            return out;
+        }
+        let Some(ir) = &self.session.ir else { return out };
+        if !self.ir_is_current_file(ir) {
+            return out;
+        }
+        for c in &ir.calls {
+            let (Some(line), Some(m)) = (c.site.line, sigs::mark(c)) else { continue };
+            let e = out.entry(line).or_insert((m, Vec::new()));
+            if m == '!' {
+                e.0 = '!';
+            }
+            e.1.extend(sigs::call_lines(c));
+        }
+        out
     }
 
     fn rebuild_optree(&mut self) {
@@ -608,11 +680,7 @@ impl Workspace {
             self.session.current_sub = Some(target.clone());
             self.session.selected_op = None;
             self.nav_cursor = None;
-            let call = match target {
-                SubRef::Main => Call::MainIr,
-                ref o => Call::SubIr(SubIrParams { sub_ref: o.clone() }),
-            };
-            let Some(rx) = self.call(call) else { return };
+            let Some(rx) = self.call(self.ir_call(&target)) else { return };
             self.pending_ir = Some(cx.spawn(async move |this, cx| {
                 let ir: Result<IrResult, String> = worker_client::typed(rx).await;
                 this.update(cx, |ws, cx| {
@@ -2254,6 +2322,9 @@ impl Workspace {
             Some(f) => f.clone(),
             None => "(no file)".into(),
         };
+        let sig = self.signature_hint();
+        let marks = self.call_marks();
+        let (mark_err, mark_warn) = (t.breakpoint_fg, t.accent);
         let tab = self.tab_width;
         let title_color = if self.pane == Pane::Source { t.accent } else { muted };
         let can_save = self.session.run_state != RunState::Idle;
@@ -2411,7 +2482,48 @@ impl Workspace {
                                                     .child(line.to_string()),
                                             ),
                                     )
-                                    .child(div().text_color(fg).child(text)),
+                                    .child(
+                                        // a call that does not fit its callee: hover for why
+                                        div()
+                                            .id(("call-mark", ix))
+                                            .w(px(14.))
+                                            .h_full()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .when_some(marks.get(&line), |d, (m, lines)| {
+                                                let tip: Vec<SharedString> = lines.iter().map(|l| l.clone().into()).collect();
+                                                d.debug_selector(|| format!("call-mark-{line}"))
+                                                    .text_color(if *m == '!' { mark_err } else { mark_warn })
+                                                    .cursor_pointer()
+                                                    .child(m.to_string())
+                                                    .tooltip(move |_, cx| {
+                                                        let lines = tip.clone();
+                                                        cx.new(|_| LinesTip { lines, muted_rest: false }).into()
+                                                    })
+                                            }),
+                                    )
+                                    .child(div().text_color(fg).child(text))
+                                    .when_some(
+                                        sig.as_ref().filter(|(l, _, _)| *l == line),
+                                        |d, (_, short, lines)| {
+                                            let short: SharedString = short.clone().into();
+                                            let tip: Vec<SharedString> = lines.iter().map(|l| l.clone().into()).collect();
+                                            d.child(
+                                                div()
+                                                    .id(("sig-hint", ix))
+                                                    .debug_selector(|| format!("sig-hint-{line}"))
+                                                    .ml_6()
+                                                    .text_color(muted)
+                                                    .cursor_default()
+                                                    .child(short)
+                                                    .tooltip(move |_, cx| {
+                                                        let lines = tip.clone();
+                                                        cx.new(|_| LinesTip { lines, muted_rest: true }).into()
+                                                    }),
+                                            )
+                                        },
+                                    ),
                             );
                         }
                         out
@@ -2646,8 +2758,20 @@ impl Workspace {
         let s = &self.session;
         let left = s.status.clone();
         let pending = s.pending_breakpoints();
+        let args = match &s.ir {
+            Some(ir) if ir.args.is_some() || !ir.calls.is_empty() => {
+                let flagged = ir.calls.iter().filter(|c| sigs::mark(c).is_some()).count();
+                format!(
+                    "args {}  calls {}{}  ",
+                    ir.args.as_ref().map(|a| format!("{} {}", a.style, sigs::arity_text(a))).unwrap_or_else(|| "-".into()),
+                    ir.calls.len(),
+                    if flagged > 0 { format!(" ({flagged} marked)") } else { String::new() }
+                )
+            }
+            _ => String::new(),
+        };
         let right = format!(
-            "perl {}  worker pid {}  {}  breakpoints {}{}",
+            "{args}perl {}  worker pid {}  {}  breakpoints {}{}",
             s.perl_version.as_deref().unwrap_or("?"),
             s.worker.as_ref().map(|w| w.pid).unwrap_or(0),
             s.run_state.label(),

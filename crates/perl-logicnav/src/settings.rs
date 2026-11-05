@@ -34,7 +34,23 @@ pub struct Settings {
     pub cell_texts: Option<bool>,
     /// Session files used, newest first.
     pub recent_sessions: Vec<RecentSession>,
+    /// Source view: the argument spec at the first line of the current
+    /// sub, and a mark on the calls that do not fit their callee.
+    pub show_signatures: bool,
+    /// Argument helpers (`Pkg::name`) whose bodies the argument analysis
+    /// follows symbolically in place of the call; the other subs of their
+    /// packages come along.
+    pub symexec_helpers: Vec<String>,
 }
+
+/// The helpers followed by default: `rearrange([NAME, VALUE], @_)`,
+/// `m4i_args(@_)`, `args my $x => 'Int'`.
+pub const DEFAULT_HELPERS: [&str; 4] = [
+    "CGI::Util::rearrange",
+    "MOP4Import::Opts::m4i_args",
+    "Smart::Args::args",
+    "Smart::Args::args_pos",
+];
 
 impl Default for Settings {
     fn default() -> Settings {
@@ -49,6 +65,8 @@ impl Default for Settings {
             cell_style: CellStyle::Trace,
             cell_texts: None,
             recent_sessions: Vec::new(),
+            show_signatures: true,
+            symexec_helpers: DEFAULT_HELPERS.iter().map(|s| s.to_string()).collect(),
         }
     }
 }
@@ -190,6 +208,10 @@ mod tests {
         std::fs::write(&path, r#"{"version": 7, "tab_width": 2, "future": true}"#).unwrap();
         let s = Settings::load_from(Some(&path));
         assert_eq!((s.version, s.tab_width, s.show_optree), (7, 2, true));
+        assert!(s.show_signatures && s.symexec_helpers == DEFAULT_HELPERS, "{:?}", s.symexec_helpers);
+        std::fs::write(&path, r#"{"symexec_helpers": ["main::take_opts_args"], "show_signatures": false}"#).unwrap();
+        let s = Settings::load_from(Some(&path));
+        assert_eq!((s.show_signatures, s.symexec_helpers.as_slice()), (false, &["main::take_opts_args".to_string()][..]));
         std::fs::write(&path, "not json").unwrap();
         assert_eq!(Settings::load_from(Some(&path)), Settings::default());
         std::fs::remove_dir_all(&dir).ok();

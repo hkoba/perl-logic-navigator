@@ -12,6 +12,7 @@ mod scrollbar;
 mod session;
 mod session_file;
 mod settings;
+mod sigs;
 mod theme;
 mod truth_table;
 mod truth_view;

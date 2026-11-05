@@ -54,6 +54,8 @@ panel); the GUI talks to the worker over a control socket.
 | `ctrl-o`, `ctrl-p` | show / hide the OpTree, the program output |
 | double-click an op (tree mode) | collapse / expand |
 | `escape` | clear the selection (and close the menu) |
+| hover the `⟨…⟩` at the end of a sub's first line | the sub's arguments, read off its whole body: `⟨$self, %args{foo = "dflt", bar, baz?}⟩` lists the positional parameters (`$x = 'd'` a default, `$x?` taken on some paths only), a hash parameter with the keys read through it (`?` optional, `= d` with a default), `→ other(@_)` where the rest is passed on, `⟪helper⟫` the helper the arguments go through, `2..2` an enforced count. The tooltip adds each parameter's slots (`$_[0]`, `$_[-1]`, `@_[1..]`), lines, checks and notes |
+| hover a `!` / `?` in front of a line | a call on that line does not fit its callee's arguments (`!`: too few / too many, a key the callee never reads, a required key missing) or could not be checked (`?`: it passes its own `@_` on). The callee is a named sub or a method resolved through the class's `@ISA` (`$self->m` in the sub's own package); the calls of the sub shown are checked, nothing else |
 | `save session` chip in the source title, or `ctrl-s` | save the session as `<script>.logicnav.json` next to the script (never done on its own): perl's arguments and `--env`, the working directory, the breakpoints and the truth-table windows with their column states. `--session` restores it; a line that moved is found again by its text, and a breakpoint in a file the program `require`s or `eval`s while running is placed when that code is compiled (shown as `○` until then). The line the program was stopped at is saved too: the next run stops there once more, which is when a truth table saved in an anonymous sub of a string eval can open (the worker knows such a sub only while it is on the stack) |
 | `ctrl-q` | quit (closing the main window quits too) |
 
@@ -92,7 +94,18 @@ own): drag the thumb or click the track to jump.
 whenever one of these changes: the tab width, which panels are shown and
 the console's height, the `libs` toggle, the main window's size, the
 `outcome:` / `cells:` chips as the defaults for new truth-table windows,
-and the sessions used last.
+and the sessions used last. Two settings are only edited in the file:
+
+- `show_signatures` (true): the argument hints and call marks in the source.
+- `symexec_helpers`: the subs the argument analysis follows into instead of
+  treating them as opaque calls, so that a sub reading its arguments through
+  a helper gets the helper's spec. Default: `CGI::Util::rearrange`,
+  `MOP4Import::Opts::m4i_args`, `Smart::Args::args`, `Smart::Args::args_pos`;
+  the other subs of a listed sub's package are followed too. The analysis
+  runs the bodies symbolically over `@_`, so a helper of your own works as
+  well: `examples/perl/signatures.pl` has `take_opts_args`, and with
+  `main::take_opts_args` added here `take_opts` reads
+  `⟪take_opts_args⟫ ⟨$self, $opts{verbose}, @rest⟩` instead of nothing.
 
 A result shows what the value is, not what it stringifies to: `42`, a
 bare string, `undef`, or `Foo=HASH(0x…) {a: 1, b: […]}` with one level of
@@ -140,12 +153,22 @@ stdin / stdout for driving it by hand.
 
 ## Status
 
-Static analysis with the truth-table view, and a debugger: breakpoints,
+Static analysis with the truth-table view and the argument hints, and a
+debugger: breakpoints,
 run / continue / step / next, call stack, `eval` in the stopped frame,
 runtime-defined subs. The debugger is `PERLDBf_LINE` plus a Rust `DB::DB`
 XSUB in the worker: breakpoints set the breakpoint flag (`OPf_SPECIAL`) on
 the statement's COP, exactly as `perl5db.pl` does through `%DB::dbline`,
 and stepping uses `$DB::single`; nothing runs per statement otherwise.
+
+The argument analysis (`inspect-core`'s `symexec` / `argspec` passes)
+reads a sub's whole body symbolically: `shift` / `pop` / `splice`, `my
+(...) = @_`, `$_[n]`, `foreach (@_)`, `%args` and `$opts->{k}` keys,
+defaults, `croak unless @_ == 2`, calls that pass `@_` on, and the
+listed helpers inlined. Call checks only report what is certain (a
+constant count outside the bounds, a constant key never read); `f(@list)`
+is not judged. They cover the calls of the sub shown, not the program:
+a checker of every call, dynamic code included, is a separate tool to come.
 
 Not yet: pausing a freely running program, conditional breakpoints,
 op-level stepping, re-running without restarting, editing sources.

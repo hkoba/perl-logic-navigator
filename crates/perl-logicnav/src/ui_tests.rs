@@ -1487,3 +1487,64 @@ fn saved_stop_resumes_into_the_eval_and_opens_its_table(cx: &mut TestAppContext)
     });
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// signatures.pl: the main program's flagged calls carry a `!` (hover
+/// text from the callee's spec); selecting a sub puts its argument spec
+/// at the end of its first line.
+#[gpui::test]
+fn signature_hint_and_call_marks(cx: &mut TestAppContext) {
+    // SAFETY: single-threaded test setup before the worker is spawned
+    unsafe { std::env::set_var("LOGICNAV_WORKER", worker_binary()) };
+    let script = workspace_root().join("examples/perl/signatures.pl").to_string_lossy().into_owned();
+    let (ws, cx) = launch_test_workspace(cx, Launch::new(vec![script.clone()]));
+    wait_until(cx, "the main program's calls", |cx| {
+        cx.update(|_, cx| ws.read(cx).session.ir.as_ref().is_some_and(|ir| !ir.calls.is_empty()))
+    });
+    let marks = cx.update(|_, cx| ws.read(cx).call_marks());
+    let mut lines: Vec<(u32, char)> = marks.iter().map(|(l, (m, _))| (*l, *m)).collect();
+    lines.sort();
+    assert_eq!(lines, [(62, '!'), (65, '!'), (67, '!')], "{marks:?}");
+    assert!(!marks.contains_key(&69), "fwd('x', 1, 2) has a constant count: the callee's forwarding is its own business");
+    assert!(marks[&67].1.iter().any(|l| l.starts_with("too_few:")), "{:?}", marks[&67]);
+    assert_eq!(cx.update(|_, cx| ws.read(cx).signature_hint()), None, "the main program has no spec");
+    // the marks are elements of their lines, hover targets apart from the gutter
+    cx.update(|_, cx| ws.update(cx, |w, cx| { w.reveal_line(67); cx.notify(); }));
+    cx.run_until_parked();
+    let m67 = cx.debug_bounds("call-mark-67").expect("the mark of strict2(1)");
+    let g67 = cx.debug_bounds("gutter-67").expect("its gutter");
+    assert!(m67.left() >= g67.right(), "{m67:?} {g67:?}");
+    assert!(cx.debug_bounds("call-mark-66").is_none(), "strict2(2, 3) fits");
+    assert!(cx.debug_bounds("sig-hint-17").is_none(), "no hint while the main program is current");
+
+    // select `opts`: the hint goes on its first line
+    cx.update(|_, cx| ws.update(cx, |w, cx| w.select_sub(SubRef::Named { name: "main::opts".into() }, cx)));
+    wait_until(cx, "the ir of opts", |cx| {
+        cx.update(|_, cx| ws.read(cx).session.ir.as_ref().is_some_and(|ir| ir.sub_ref == SubRef::Named { name: "main::opts".into() }))
+    });
+    let (line, short, details) = cx.update(|_, cx| ws.read(cx).signature_hint()).expect("a hint");
+    assert_eq!((line, short.as_str()), (17, "⟨$self, %args{foo = \"dflt\", bar, baz?}⟩"));
+    assert!(details.iter().any(|l| l == "%args{bar} (required)  L20"), "{details:?}");
+    cx.update(|_, cx| ws.update(cx, |w, cx| { w.reveal_line(17); cx.notify(); }));
+    cx.run_until_parked();
+    let hint = cx.debug_bounds("sig-hint-17").expect("the hint is laid out");
+    let text = cx.debug_bounds("source-line-17").unwrap();
+    assert!(hint.left() > text.left() + px(64.), "after the text: {hint:?} in {text:?}");
+    assert!(cx.update(|_, cx| ws.read(cx).call_marks()).is_empty(), "opts makes no flagged call");
+    // a call passing the sub's own @_ on cannot be counted: `?`
+    cx.update(|_, cx| ws.update(cx, |w, cx| w.select_sub(SubRef::Named { name: "main::fwd".into() }, cx)));
+    wait_until(cx, "the ir of fwd", |cx| {
+        cx.update(|_, cx| ws.read(cx).session.ir.as_ref().is_some_and(|ir| ir.sub_ref == SubRef::Named { name: "main::fwd".into() }))
+    });
+    let marks = cx.update(|_, cx| ws.read(cx).call_marks());
+    assert_eq!(marks.get(&36).map(|(m, _)| *m), Some('?'), "{marks:?}");
+    assert_eq!(cx.update(|_, cx| ws.read(cx).signature_hint()).map(|(l, s, _)| (l, s)), Some((34, "⟨$self⟩ → other(@_)".into())));
+    cx.update(|_, cx| ws.update(cx, |w, cx| w.select_sub(SubRef::Named { name: "main::opts".into() }, cx)));
+    wait_until(cx, "the ir of opts again", |cx| {
+        cx.update(|_, cx| ws.read(cx).session.ir.as_ref().is_some_and(|ir| ir.sub_ref == SubRef::Named { name: "main::opts".into() }))
+    });
+    // off with the setting
+    cx.update(|_, cx| ws.update(cx, |w, cx| { w.settings.show_signatures = false; cx.notify(); }));
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| ws.read(cx).signature_hint()).is_none());
+    assert!(cx.update(|_, cx| ws.read(cx).call_marks()).is_empty());
+}
