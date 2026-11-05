@@ -28,10 +28,13 @@ use serde_json::Value;
 pub use inspect_core;
 pub use inspect_core::ir::SubIr;
 pub use inspect_core::passes::logic::{self, Identity, LogicSpec, RangeLogic};
+pub use inspect_core::passes::argspec::ArgSpec;
+pub use inspect_core::passes::callsites::{CallSite, Callee, Invocant};
+pub use inspect_core::passes::check::Finding;
 pub use inspect_core::passes::{StmtSpan, statement_tree};
 
 /// Version of this protocol, exchanged by `hello`.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// One request line.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -53,8 +56,15 @@ pub enum Call {
     Files,
     Source(SourceParams),
     Subs(SubsParams),
+    /// The op tree of a sub (or of the main program, `SubRef::Main`) with
+    /// its argument spec and the checks of the calls it makes.
     SubIr(SubIrParams),
+    /// `SubIr` of the main program without helpers (kept for older
+    /// clients; the GUI sends `SubIr` with `SubRef::Main`).
     MainIr,
+    /// The argument spec of a sub alone (for tools that check many
+    /// calls). Answers [`ArgSpecResult`].
+    ArgSpec(SubIrParams),
     LogicRange(LogicRangeParams),
     Shutdown,
     // --- debugger -------------------------------------------------------
@@ -331,6 +341,12 @@ pub struct SubInfo {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubIrParams {
     pub sub_ref: SubRef,
+    /// Argument helpers (`Pkg::name`) whose bodies the argument analysis
+    /// runs symbolically in place of the call (`CGI::Util::rearrange`,
+    /// `MOP4Import::Opts::m4i_args`, …); subs of the same package come
+    /// along. Used for the sub itself and for the callees it checks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub symexec_helpers: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -342,6 +358,36 @@ pub struct IrResult {
     pub statement_tree: Vec<StmtSpan>,
     /// The anonymous subs of `ir.anon_subs` as refs the worker accepts.
     pub anon_refs: Vec<(u32, SubRef)>,
+    /// How the sub takes its arguments (None for the main program).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<ArgSpec>,
+    /// Every call the body makes, checked against its callee where the
+    /// callee is a perl sub the worker could find.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<CallCheck>,
+}
+
+/// One call of a sub, with what is known of its callee.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CallCheck {
+    pub site: CallSite,
+    /// The callee, when it was found: a named sub, or the method resolved
+    /// through the class's MRO (`$self->m` in the sub's own package).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<SubRef>,
+    /// Its argument spec; None when it is an XSUB or was not found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<ArgSpec>,
+    /// What does not fit (`check_call`): too_few, too_many, unknown_key,
+    /// missing_key, note.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<Finding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArgSpecResult {
+    pub sub_ref: SubRef,
+    pub args: ArgSpec,
 }
 
 // ---------------------------------------------------------- logic_range
@@ -859,6 +905,35 @@ mod tests {
                 kind: EventKind::Exited { code: 3 }
             })
         );
+    }
+
+    #[test]
+    fn sub_ir_params_helpers_are_optional() {
+        let r: Request = serde_json::from_str(r#"{"id":1,"method":"sub_ir","params":{"sub_ref":{"kind":"main"}}}"#).unwrap();
+        assert_eq!(
+            r.call,
+            Call::SubIr(SubIrParams { sub_ref: SubRef::Main, symexec_helpers: vec![] })
+        );
+        let r = Request {
+            id: 2,
+            call: Call::ArgSpec(SubIrParams {
+                sub_ref: SubRef::Named { name: "main::f".into() },
+                symexec_helpers: vec!["CGI::Util::rearrange".into()],
+            }),
+        };
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["method"], json!("arg_spec"));
+        assert_eq!(v["params"]["symexec_helpers"], json!(["CGI::Util::rearrange"]));
+        assert_eq!(serde_json::from_value::<Request>(v).unwrap(), r);
+        // an older worker's ir result has neither args nor calls
+        let ir: IrResult = serde_json::from_value(json!({
+            "sub_ref": {"kind": "main"},
+            "ir": {"file": null, "lines": null, "proto": null, "pad": [], "start_id": null,
+                   "root": {"id": 0, "name": "leave", "op_type": 0, "class": "LISTOP", "flags": 0, "private": 0, "targ": 0}},
+            "node_lines": [], "statement_tree": [], "anon_refs": []
+        }))
+        .unwrap();
+        assert!(ir.args.is_none() && ir.calls.is_empty());
     }
 
     #[test]

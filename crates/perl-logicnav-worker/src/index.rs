@@ -22,6 +22,8 @@ pub struct AnonEntry {
 pub struct Index {
     pub subs: Vec<SubInfo>,
     pub anon: HashMap<usize, AnonEntry>,
+    /// CVs whose stash slot has been made a glob (`ensure_globs`).
+    globbed: std::collections::HashSet<usize>,
 }
 
 /// The worker's own `DB::DB` is not a sub of the program.
@@ -32,6 +34,22 @@ fn is_debugger_hook(s: &SubInfo) -> bool {
 impl Index {
     pub fn refresh(&mut self, perl: &Perl) {
         self.subs = subs::list_subs(perl);
+        self.ensure_globs(perl);
+    }
+
+    /// Give every listed sub a glob. perl keeps a sub declared with `sub
+    /// name {}` as a bare code ref in its stash until something asks for
+    /// the glob, and a call compiled while the slot is bare holds that
+    /// ref instead of a `gv` with a name: the op tree then says `<gv>`
+    /// where it should say the callee. Fetching the glob (`get_cv`)
+    /// upgrades the slot in place, so the same op reads as the name
+    /// afterwards. Done once per CV.
+    fn ensure_globs(&mut self, perl: &Perl) {
+        for s in &self.subs {
+            if s.home.is_none() && self.globbed.insert(s.cv_addr) {
+                subs::find_cv(perl, &s.qualified_name());
+            }
+        }
     }
 
     /// Re-list the subs; what changed since the previous listing, if
@@ -39,6 +57,7 @@ impl Index {
     pub fn refresh_diff(&mut self, perl: &Perl) -> Option<(Vec<proto::SubInfo>, Vec<SubRef>)> {
         let old = std::mem::take(&mut self.subs);
         self.subs = subs::list_subs(perl);
+        self.ensure_globs(perl);
         let key = |s: &SubInfo| (s.qualified_name(), s.cv_addr);
         let old_keys: std::collections::HashSet<_> = old.iter().map(key).collect();
         let new_keys: std::collections::HashSet<_> = self.subs.iter().map(key).collect();

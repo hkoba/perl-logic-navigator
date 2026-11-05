@@ -136,7 +136,7 @@ fn breakpoints_steps_and_evals() {
     assert!(matches!(anon, SubRef::Cv { .. }), "{anon:?}");
     let stack: Vec<StackFrame> = w.ok(Call::Stack);
     assert!(stack[0].name.starts_with("sub {...} at "), "{:?}", stack[0]);
-    let ir: IrResult = w.ok(Call::SubIr(SubIrParams { sub_ref: anon }));
+    let ir: IrResult = w.ok(Call::SubIr(SubIrParams { sub_ref: anon, symexec_helpers: vec![] }));
     assert_eq!(ir.ir.lines, Some((22, 23)));
     // the program's output so far reached the pipe (flushed at the stop)
     let out = w.stdout_until(|o| o.contains("both\n"));

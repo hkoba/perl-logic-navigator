@@ -119,6 +119,7 @@ fn guard_pl_end_to_end() {
     let ir: IrResult = result(
         w.call(Call::SubIr(SubIrParams {
             sub_ref: classify.sub_ref.clone(),
+            symexec_helpers: vec![],
         }))
         .unwrap(),
     );
@@ -173,6 +174,7 @@ fn guard_pl_end_to_end() {
     let anon_ir: IrResult = result(
         w.call(Call::SubIr(SubIrParams {
             sub_ref: anon_ref.clone(),
+            symexec_helpers: vec![],
         }))
         .unwrap(),
     );
@@ -207,4 +209,90 @@ fn guard_pl_end_to_end() {
     assert_eq!(w.call(Call::Shutdown).unwrap(), json!(null));
     let status = w.child.wait().expect("wait");
     assert!(status.success());
+}
+
+/// signatures.pl: the argument spec of a sub, the checks of the main
+/// program's calls, and a local helper followed on request.
+#[test]
+fn signatures_pl_args_and_calls() {
+    let script = format!("{}/../../examples/perl/signatures.pl", env!("CARGO_MANIFEST_DIR"));
+    let mut w = Worker::start(&script);
+    result::<HelloResult>(w.call(Call::Hello(HelloParams { protocol_version: PROTOCOL_VERSION })).unwrap());
+    let load: LoadResult = result(w.call(Call::Load(LoadParams::default())).unwrap());
+    assert_eq!(load.rc, 0);
+    let sub_ir = |w: &mut Worker, name: &str, helpers: &[&str]| -> IrResult {
+        let sub_ref = if name == "main" { SubRef::Main } else { SubRef::Named { name: name.into() } };
+        result(
+            w.call(Call::SubIr(SubIrParams {
+                sub_ref,
+                symexec_helpers: helpers.iter().map(|h| h.to_string()).collect(),
+            }))
+            .unwrap(),
+        )
+    };
+
+    // my ($self, %args) = @_; $args{foo} // 'dflt'; $args{bar}; exists $args{baz}
+    let opts = sub_ir(&mut w, "main::opts", &[]);
+    let args = opts.args.expect("a sub has an argument spec");
+    assert_eq!(args.style, "unpack");
+    let names: Vec<Option<&str>> = args.params.iter().map(|p| p.name.as_deref()).collect();
+    assert_eq!(names, [Some("$self"), Some("%args")]);
+    let keys: Vec<(&str, Option<&str>, bool)> =
+        args.named.iter().map(|n| (n.key.as_str(), n.default.as_deref(), n.required)).collect();
+    assert_eq!(keys, [("foo", Some("\"dflt\""), false), ("bar", None, true), ("baz", None, false)]);
+    assert!(args.named.iter().all(|n| n.via.as_deref() == Some("%args")));
+
+    // my $sum = shift; foreach my $val (@_) { ... }
+    let mysum = sub_ir(&mut w, "main::mysum", &[]);
+    let names: Vec<Option<&str>> = mysum.args.as_ref().unwrap().params.iter().map(|p| p.name.as_deref()).collect();
+    assert_eq!(names, [Some("$sum"), Some("@_")]);
+
+    // the main program: no spec of its own, every call checked
+    let main = sub_ir(&mut w, "main", &[]);
+    assert!(main.args.is_none());
+    let by_line = |line: u32| -> Vec<String> {
+        main.calls
+            .iter()
+            .filter(|c| c.site.line == Some(line))
+            .flat_map(|c| c.findings.iter().map(|f| f.kind.clone()))
+            .collect()
+    };
+    assert_eq!(by_line(60), Vec::<String>::new(), "mysum(@list): the length is unknown");
+    assert_eq!(by_line(62), ["unknown_key", "missing_key"], "opts('me', baz => 1, qux => 2)");
+    assert_eq!(by_line(64), Vec::<String>::new(), "pair(1, 2, 3): $_[1] bounds nothing");
+    assert_eq!(by_line(65), ["too_many"], "other(1, 2, 3)");
+    assert_eq!(by_line(67), ["too_few"], "strict2(1) inside eval {{}}");
+    assert_eq!(by_line(69), Vec::<String>::new(), "fwd('x', 1, 2) passes the rest on to other");
+    let strict2 = main.calls.iter().find(|c| c.site.line == Some(67)).unwrap();
+    assert_eq!(strict2.target, Some(SubRef::Named { name: "main::strict2".into() }));
+    assert_eq!(strict2.spec.as_ref().map(|s| (s.min_arity, s.max_arity)), Some((2, Some(2))));
+
+    // a call to a sub defined earlier in the file: perl compiled it
+    // against a bare code ref in the stash, which the worker turns into
+    // a glob so that the callee has a name
+    let take_opts = sub_ir(&mut w, "main::take_opts", &[]);
+    let helper_call = take_opts.calls.iter().find(|c| c.site.line == Some(54)).expect("take_opts_args(@_)");
+    assert_eq!(helper_call.site.callee, Callee::Named { name: "main::take_opts_args".into() });
+    assert_eq!(take_opts.args.as_ref().unwrap().style, "none", "without the helper nothing is known");
+    // ... and followed when listed as a helper
+    let take_opts = sub_ir(&mut w, "main::take_opts", &["main::take_opts_args"]);
+    let args = take_opts.args.unwrap();
+    assert_eq!(args.style, "helper");
+    let names: Vec<Option<&str>> = args.params.iter().map(|p| p.name.as_deref()).collect();
+    assert_eq!(names, [Some("$self"), Some("$opts"), Some("@rest")]);
+    assert_eq!(args.helpers.iter().map(|h| (h.callee.as_str(), h.inlined)).collect::<Vec<_>>(), [("take_opts_args", true)]);
+    // the main program's call to it is checked against that spec
+    let main2 = sub_ir(&mut w, "main", &["main::take_opts_args"]);
+    let c = main2.calls.iter().find(|c| c.site.line == Some(70)).unwrap();
+    assert_eq!(c.spec.as_ref().map(|s| s.style.as_str()), Some("helper"));
+    assert!(c.findings.is_empty(), "{:?}", c.findings);
+
+    // the spec alone
+    let spec: ArgSpecResult = result(
+        w.call(Call::ArgSpec(SubIrParams { sub_ref: SubRef::Named { name: "main::pair".into() }, symexec_helpers: vec![] })).unwrap(),
+    );
+    assert_eq!((spec.args.style.as_str(), spec.args.min_arity), ("positional", 2));
+    assert!(w.call(Call::ArgSpec(SubIrParams { sub_ref: SubRef::Main, symexec_helpers: vec![] })).is_err());
+    assert_eq!(w.call(Call::Shutdown).unwrap(), json!(null));
+    assert!(w.child.wait().expect("wait").success());
 }

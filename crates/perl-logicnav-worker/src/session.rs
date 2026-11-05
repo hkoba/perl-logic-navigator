@@ -21,13 +21,14 @@ use inspect_core::passes::{self, logic};
 use libperl_rs::{Cv, Op, Perl, perl_call};
 use logicnav_protocol::{
     BreakpointInfo, BreakpointParams, BreakpointResult, BreakpointSpec, BreakpointSpecResult, Call,
-    ClearBreakpointParams, EventKind, FileInfo, FileKey, FileKind, HelloResult, IrResult, LoadParams,
+    ClearBreakpointParams, EventKind, FileInfo, FileKey, FileKind, ArgSpecResult, HelloResult, IrResult, LoadParams,
     LoadResult, Location, LogLevel, LogicRangeParams, LogicRangeResult, PROTOCOL_VERSION, PerlInfo,
     Request, Response, SourceOrigin, SourceParams, SourceResult, StopReason, StoppedParams, SubRef,
-    SubsParams, eval_name, relocate, relocate_exact,
+    SubIrParams, SubsParams, eval_name, relocate, relocate_exact,
 };
 use serde_json::Value;
 
+use crate::argcheck;
 use crate::calls;
 use crate::index::Index;
 use crate::perldb;
@@ -215,8 +216,9 @@ impl Session {
             Call::Files => ok(self.files()?),
             Call::Source(p) => ok(self.source(p)?),
             Call::Subs(p) => ok(self.subs(p)?),
-            Call::SubIr(p) => ok(self.ir(p.sub_ref)?),
-            Call::MainIr => ok(self.ir(SubRef::Main)?),
+            Call::SubIr(p) => ok(self.ir(p.sub_ref, &p.symexec_helpers)?),
+            Call::MainIr => ok(self.ir(SubRef::Main, &[])?),
+            Call::ArgSpec(p) => ok(self.arg_spec(p)?),
             Call::LogicRange(p) => ok(self.logic_range(p)?),
             Call::Shutdown => {
                 let Session { perl, values, .. } = self;
@@ -801,17 +803,32 @@ impl Session {
         }
     }
 
-    fn ir(&mut self, r: SubRef) -> Result<IrResult, String> {
+    fn ir(&mut self, r: SubRef, helpers: &[String]) -> Result<IrResult, String> {
         let captured = self.capture(&r)?;
         let anon_refs = self.index.register_anons(&r, &captured);
         let ir = captured.ir;
+        let perl = self.perl()?;
+        let args = (r != SubRef::Main).then(|| argcheck::arg_spec(perl, &ir, helpers));
+        let calls = argcheck::call_checks(perl, &self.index, &ir, helpers);
         Ok(IrResult {
             node_lines: passes::node_lines(&ir),
             statement_tree: passes::statement_tree(&ir),
             anon_refs,
+            args,
+            calls,
             sub_ref: r,
             ir,
         })
+    }
+
+    fn arg_spec(&mut self, p: SubIrParams) -> Result<ArgSpecResult, String> {
+        if p.sub_ref == SubRef::Main {
+            return Err("the main program takes no arguments".into());
+        }
+        let captured = self.capture(&p.sub_ref)?;
+        self.index.register_anons(&p.sub_ref, &captured);
+        let args = argcheck::arg_spec(self.perl()?, &captured.ir, &p.symexec_helpers);
+        Ok(ArgSpecResult { sub_ref: p.sub_ref, args })
     }
 
     fn logic_range(&mut self, p: LogicRangeParams) -> Result<LogicRangeResult, String> {
