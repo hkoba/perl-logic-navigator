@@ -313,6 +313,7 @@ mod tests {
             pairs_from: 0,
             forwards_args: false,
             kind: "call".into(),
+            line_seq: 0,
         };
         let mut c = CallCheck { site, target: None, spec: Some(spec()), findings: vec![] };
         assert_eq!(mark(&c), None);

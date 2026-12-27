@@ -757,6 +757,7 @@ mod tests {
                 vec![inspect_core::passes::logic::CondSite { node: 9, line: Some(5), neg: false, text: String::new() }],
             ],
             cond_negs: vec![],
+            truncated: false,
         }
     }
 
@@ -781,6 +782,7 @@ mod tests {
                 vec![inspect_core::passes::logic::CondSite { node: 9, line: Some(5), neg: false, text: String::new() }],
             ],
             cond_negs: vec![],
+            truncated: false,
         }
     }
 
@@ -1022,6 +1024,7 @@ mod tests {
                 table: None,
                 cond_sites: vec![vec![]; n],
                 cond_negs: vec![],
+                truncated: false,
             };
             let a: Vec<Option<bool>> = (0..n)
                 .map(|_| match next(3) {
@@ -1054,6 +1057,7 @@ mod tests {
             table: None,
             cond_sites: vec![vec![], vec![]],
             cond_negs: vec![],
+            truncated: false,
         };
         let got = outcomes_of(&spec, &[Some(true), None], SPLIT_BUDGET);
         assert_eq!(
@@ -1094,6 +1098,7 @@ mod tests {
             table: None,
             cond_sites: vec![vec![]; n],
             cond_negs: vec![],
+            truncated: false,
         };
         let mut t = TruthTable::new(spec);
         assert_eq!(
@@ -1121,6 +1126,7 @@ mod tests {
                 table: None,
                 cond_sites: vec![],
                 cond_negs: vec![],
+                truncated: false,
             })
             .rows(),
             RowArea::NoConds
@@ -1230,6 +1236,7 @@ mod tests {
             table: None,
             cond_sites: vec![vec![]; 3],
             cond_negs: vec![],
+            truncated: false,
         };
         let t2 = TruthTable::rebuild_keeping(&t, spec2);
         assert_eq!(t2.state(1), ColState::Hidden);
