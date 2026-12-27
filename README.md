@@ -151,6 +151,27 @@ cargo run -p perl-logicnav -- examples/perl/guard.pl
 `perl-logicnav-worker --stdio -- script.pl` serves the protocol on
 stdin / stdout for driving it by hand.
 
+## Install
+
+The GUI starts the worker from `$LOGICNAV_WORKER`, or else from the
+binary named `perl-logicnav-worker` next to its own executable, so
+install both into the same `bin`:
+
+```sh
+cargo install --locked --path crates/perl-logicnav-worker
+cargo install --locked --path crates/perl-logicnav
+perl-logicnav script.pl
+```
+
+`--locked` keeps the versions in `Cargo.lock`; without it `cargo install`
+resolves the newest dependencies, and a newer `libc` no longer builds the
+`xattr 0.2` that gpui pulls in (`cannot find value ENOATTR`).
+`cargo install` builds the release profile into `target/release`.
+`PERL=/path/to/perl cargo install --locked --path crates/perl-logicnav-worker`
+binds the worker to that perl; `--root DIR` installs under `DIR/bin`;
+`--force` reinstalls after a change. The Inspect checkout next to this
+one stays a build-time dependency.
+
 ## Status
 
 Static analysis with the truth-table view and the argument hints, and a
