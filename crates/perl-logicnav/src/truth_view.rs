@@ -782,6 +782,12 @@ impl TruthWindow {
             RowArea::TooManyFree { free, max } => format!("{free} free conditions (max {max})"),
             RowArea::NoConds => "no conditions".into(),
         };
+        // the analysis hit its caps: the table lacks the dropped outcomes
+        let count_label = if spec.truncated {
+            format!("{count_label} (truncated: more outcomes than analyzed)")
+        } else {
+            count_label
+        };
         let selected_lines: Vec<(String, Option<u32>)> = match selected_row {
             Some(r) => {
                 let h = table.highlight(r);
